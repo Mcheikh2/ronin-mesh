@@ -14,7 +14,7 @@ macOS, or with LAN multicast discovery. Not security-audited.
 - CLI (`init`, `daemon`, `status`, `pair invite|join|confirm|refuse|show`, `add-folder`, `history`,
   `conflicts`, `resolve`, `limit`, `rescan`, `ui-url`, `stop`) and the web UI (transit map, pairing
   dialog, conflicts, history timeline, bandwidth charts, forms).
-- Tests, all passing in `tests/last-run.txt` (commit `d7ea7be`): 43 unit, 17 protocol, 7 API boundary,
+- Tests, all passing in `tests/last-run.txt` (commit `077f358`): 43 unit, 17 protocol, 7 API boundary,
   4 peer boundary, 8 multi-device end to end, 1 release measurement, and the browser test of the UI
   (24 checks). Measurements in `docs/MEASUREMENTS.md`.
 - Seven screenshots (`docs/screenshots/`, commands in its README), each opened and checked.

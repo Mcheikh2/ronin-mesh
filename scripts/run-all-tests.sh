@@ -18,10 +18,13 @@ exe="target/release/ronin-mesh"
 [ -f "$exe.exe" ] && exe="$exe.exe"
 
 status=0
+# Checked before the log is rewritten, and without the log itself, which every run changes.
+dirty=""
+git diff --quiet HEAD -- . ":(exclude)$log" 2>/dev/null || dirty=" (with uncommitted changes)"
 {
   echo "Ronin Mesh: full test run"
   echo "date:    $(date -u '+%Y-%m-%d %H:%M:%S') UTC"
-  echo "commit:  $(git rev-parse --short HEAD 2>/dev/null || echo unknown)$(git diff --quiet HEAD 2>/dev/null || echo ' (with uncommitted changes)')"
+  echo "commit:  $(git rev-parse --short HEAD 2>/dev/null || echo unknown)$dirty"
   echo "rustc:   $(rustc --version)"
   echo "node:    $(node --version 2>/dev/null || echo 'not found')"
   echo "os:      $(uname -s -r)"

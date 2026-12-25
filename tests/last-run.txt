@@ -1,6 +1,6 @@
 Ronin Mesh: full test run
-date:    2026-12-25 15:14:50 UTC
-commit:  d7ea7be
+date:    2026-12-25 15:27:44 UTC
+commit:  077f358 (with uncommitted changes)
 rustc:   rustc 1.100.1 (20ddd0171 2026-11-25)
 node:    v24.21.0
 os:      MINGW64_NT-10.0-26300 3.4.10-bc1f6498.x86_64
@@ -9,55 +9,56 @@ os:      MINGW64_NT-10.0-26300 3.4.10-bc1f6498.x86_64
 == 1. cargo test (debug build)
 == $ cargo test -- --nocapture
 ================================================================================
-    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.53s
+   Compiling ronin-mesh v0.1.0 (E:\MCHEIKH - WORKSPACE\ronin-apps\software\ronin-mesh)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 5.89s
      Running unittests src\lib.rs (target\debug\build\ronin-mesh/08393a709635f1b2\out\ronin_mesh-08393a709635f1b2.exe)
 
 running 43 tests
-test bucket::tests::idle_time_refills_only_up_to_the_burst ... ok
+test bucket::tests::rate_changes_apply_immediately ... ok
 test bucket::tests::unlimited_never_waits ... ok
-test conflict::tests::an_edit_beats_a_newer_deletion ... ok
-test conflict::tests::identical_content_and_double_deletion_merge ... ok
-test chunker::tests::empty_and_tiny_files ... ok
 test config::tests::minimal_file_gets_defaults ... ok
-test config::tests::ui_must_stay_on_loopback ... ok
+test config::tests::config_round_trips_through_toml ... ok
+test chunker::tests::empty_and_tiny_files ... ok
 test conflict::tests::later_edit_wins_and_both_devices_agree ... ok
 test conflict::tests::ties_break_on_device_then_hash ... ok
-test bucket::tests::long_run_rate_matches_the_limit ... ok
-test config::tests::config_round_trips_through_toml ... ok
-test conflict::tests::copy_names_keep_folder_and_extension ... ok
-test bucket::tests::rate_changes_apply_immediately ... ok
-test chunker::tests::offsets_and_consistency ... ok
-test discovery::tests::table_uses_sender_ip_ignores_self_and_expires ... ok
 test discovery::tests::memory_hub_delivers_to_others_only ... ok
+test bucket::tests::idle_time_refills_only_up_to_the_burst ... ok
+test chunker::tests::offsets_and_consistency ... ok
+test bucket::tests::long_run_rate_matches_the_limit ... ok
+test config::tests::ui_must_stay_on_loopback ... ok
+test conflict::tests::copy_names_keep_folder_and_extension ... ok
+test conflict::tests::an_edit_beats_a_newer_deletion ... ok
 test ids::tests::ids_are_stable_and_parse_back ... ok
-test discovery::tests::beacons_round_trip_and_bad_ones_are_dropped ... ok
-test pairing::tests::invitations_expire_and_count_attempts ... ok
-test pairing::tests::sas_depends_on_every_input ... ok
+test discovery::tests::table_uses_sender_ip_ignores_self_and_expires ... ok
+test conflict::tests::identical_content_and_double_deletion_merge ... ok
 test pairing::tests::codes_are_eight_digits_and_normalise ... ok
+test pairing::tests::invitations_expire_and_count_attempts ... ok
+test discovery::tests::beacons_round_trip_and_bad_ones_are_dropped ... ok
 test ids::tests::derive_public_matches_generated_key ... ok
+test pairing::tests::sas_depends_on_every_input ... ok
 test pathsafe::tests::accepts_ordinary_paths ... ok
-test pathsafe::tests::local_mapping_round_trips_and_stays_below_root ... ok
 test noise::tests::handshake_authenticates_both_static_keys ... ok
+test pathsafe::tests::local_mapping_round_trips_and_stays_below_root ... ok
 test pathsafe::tests::refuses_escapes_and_reserved_names ... ok
 test proto::tests::garbage_does_not_decode ... ok
+test proto::tests::messages_round_trip ... ok
+test vv::tests::bytes_round_trip_and_garbage_is_refused ... ok
+test util::tests::hex_round_trip ... ok
+test chunker::tests::streaming_and_in_memory_agree ... ok
 test proto::tests::names_and_folder_ids ... ok
 test util::tests::formats_sizes_and_times ... ok
-test util::tests::hex_round_trip ... ok
-test util::tests::parses_rates ... ok
-test vv::tests::bytes_round_trip_and_garbage_is_refused ... ok
 test vv::tests::compare_covers_all_orders ... ok
 test vv::tests::concurrent_edits_then_merge_and_increment_is_newer_than_both ... ok
 test vv::tests::increment_uses_wall_clock_floor ... ok
 test vv::tests::merge_dominates_both_sides ... ok
-test proto::tests::messages_round_trip ... ok
-test chunker::tests::streaming_and_in_memory_agree ... ok
+test chunker::tests::an_insertion_changes_only_nearby_chunks ... ok
+test util::tests::parses_rates ... ok
 test noise::tests::large_messages_are_fragmented_and_reassembled ... ok
 test db::tests::transfers_remember_acknowledged_chunks ... ok
 test db::tests::files_sequences_and_chunk_locations ... ok
-test chunker::tests::an_insertion_changes_only_nearby_chunks ... ok
 test db::tests::refuses_foreign_sqlite_files ... ok
 
-test result: ok. 43 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.04s
+test result: ok. 43 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.11s
 
      Running unittests src\main.rs (target\debug\build\ronin-mesh/1d8c7ff68843b342\out\ronin_mesh-1d8c7ff68843b342.exe)
 
@@ -68,34 +69,34 @@ test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
      Running tests\api_boundaries.rs (target\debug\build\ronin-mesh/e4484ac2dd0f4a90\out\api_boundaries-e4484ac2dd0f4a90.exe)
 
 running 7 tests
-test every_api_request_needs_the_token ... ok
-test invalid_input_gets_a_clear_error_and_changes_nothing ... ok
-test foreign_host_and_origin_headers_are_refused ... ok
 test pairing_attempts_are_limited_and_both_people_must_accept ... ok
+test invalid_input_gets_a_clear_error_and_changes_nothing ... ok
+test every_api_request_needs_the_token ... ok
+test foreign_host_and_origin_headers_are_refused ... ok
+test the_page_is_served_with_a_strict_policy ... ok
 test the_api_only_listens_on_loopback ... ok
 test the_cli_explains_when_no_device_is_running ... ok
-test the_page_is_served_with_a_strict_policy ... ok
 
-test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.84s
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 4.58s
 
      Running tests\e2e.rs (target\debug\build\ronin-mesh/9f37cdc27d9d07d0\out\e2e-9f37cdc27d9d07d0.exe)
 
 running 9 tests
 test measure_throughput_memory_and_startup ... ignored
 test a_missing_folder_is_reported_and_never_turns_into_deletions ... ok
-MEASURE resume: 50331648 byte file, receiver killed after 17163364 bytes (sampled); after restart 16575900 bytes resumed from the partial file and 33755748 bytes fetched; bytes sent twice between 587464 and 699196 (upper bound includes protocol overhead); restart to finish 2.6 s
+test concurrent_edits_keep_both_versions_and_resolve_everywhere ... ok
+MEASURE bandwidth: limit 2097152 B/s, 12582912 bytes in 5.95 s = 2115842 B/s (100.9% of the limit); sender samples mean 2034877 B/s, peak 2222560 B/s over 12 samples
+test the_upload_limit_holds ... ok
+test loopback_discovery_finds_devices_and_pairs_by_device_id ... ok
+test three_devices_keep_syncing_when_one_is_gone ... ok
+MEASURE resume: 50331648 byte file, receiver killed after 16978109 bytes (sampled); after restart 16575900 bytes resumed from the partial file and 33755748 bytes fetched; bytes sent twice between 402209 and 550242 (upper bound includes protocol overhead); restart to finish 2.7 s
 test a_transfer_resumes_after_the_receiver_is_killed ... ok
 test an_edit_beats_a_concurrent_deletion ... ok
-test three_devices_keep_syncing_when_one_is_gone ... ok
-test loopback_discovery_finds_devices_and_pairs_by_device_id ... ok
-MEASURE bandwidth: limit 2097152 B/s, 12582912 bytes in 5.96 s = 2110873 B/s (100.7% of the limit); sender samples mean 2045519 B/s, peak 2179443 B/s over 12 samples
-test the_upload_limit_holds ... ok
-test concurrent_edits_keep_both_versions_and_resolve_everywhere ... ok
 MEASURE edit: 100 bytes inserted into a 4194404 byte file: 35837 bytes sent, 4158567 bytes reused
 MEASURE rename: 0 bytes sent for a renamed file
 test two_devices_create_modify_rename_delete ... ok
 
-test result: ok. 8 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 40.84s
+test result: ok. 8 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 42.47s
 
      Running tests\peer_boundaries.rs (target\debug\build\ronin-mesh/95148284b4f94c8b\out\peer_boundaries-95148284b4f94c8b.exe)
 
@@ -105,25 +106,25 @@ test an_unpaired_device_gets_nothing ... ok
 test a_device_reads_only_the_folders_shared_with_it ... ok
 test hostile_paths_from_a_paired_device_are_refused ... ok
 
-test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 10.40s
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 9.28s
 
      Running tests\protocol.rs (target\debug\build\ronin-mesh/4f8a1d84e5e827dd\out\protocol-4f8a1d84e5e827dd.exe)
 
 running 17 tests
-test an_oversized_message_is_refused_before_allocation ... ok
-test a_man_in_the_middle_without_the_code_fails ... ok
-test the_right_code_gives_the_same_string_on_both_devices ... ok
-test a_nonce_that_does_not_match_its_commitment_is_refused ... ok
-test reordered_frames_are_refused ... ok
-test a_wrong_code_fails_on_both_devices_without_a_string ... ok
-test both_decisions_are_needed ... ok
-test a_dropped_frame_is_noticed ... ok
 test pairing_keys_are_bound_to_the_session ... ok
-test a_tampered_frame_is_refused ... ok
-test handshake_authenticates_both_devices_through_a_relay ... ok
 test a_replayed_frame_is_refused ... ok
 test untouched_frames_arrive_in_order ... ok
+test a_tampered_frame_is_refused ... ok
+test a_dropped_frame_is_noticed ... ok
+test handshake_authenticates_both_devices_through_a_relay ... ok
+test reordered_frames_are_refused ... ok
+test a_nonce_that_does_not_match_its_commitment_is_refused ... ok
+test an_oversized_message_is_refused_before_allocation ... ok
+test the_right_code_gives_the_same_string_on_both_devices ... ok
+test a_wrong_code_fails_on_both_devices_without_a_string ... ok
+test a_man_in_the_middle_without_the_code_fails ... ok
 test a_man_in_the_middle_with_the_code_shows_different_strings ... ok
+test both_decisions_are_needed ... ok
 test a_peer_with_another_prologue_is_refused ... ok
 test a_truncated_stream_reports_a_closed_connection ... ok
 test altered_handshake_messages_fail ... ok
@@ -136,38 +137,37 @@ running 0 tests
 
 test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
 
--- exit code 0 after 66 s
+-- exit code 0 after 74 s
 
 ================================================================================
 == 2. release build
 == $ cargo build --release
 ================================================================================
-   Compiling ronin-mesh v0.1.0 (E:\MCHEIKH - WORKSPACE\ronin-apps\software\ronin-mesh)
-    Finished `release` profile [optimized] target(s) in 33.63s
--- exit code 0 after 34 s
+    Finished `release` profile [optimized] target(s) in 0.56s
+-- exit code 0 after 1 s
 
 ================================================================================
 == 3. measurement test (release build)
 == $ cargo test --release --test e2e -- --include-ignored measure --nocapture
 ================================================================================
    Compiling ronin-mesh v0.1.0 (E:\MCHEIKH - WORKSPACE\ronin-apps\software\ronin-mesh)
-    Finished `release` profile [optimized] target(s) in 9.80s
+    Finished `release` profile [optimized] target(s) in 11.01s
      Running tests\e2e.rs (target\release\build\ronin-mesh/48d940b47fd19c90\out\e2e-48d940b47fd19c90.exe)
 
 running 1 test
-MEASURE startup: alpha ready in Some(4) ms, bravo ready in Some(3) ms
-MEASURE index: 1000 files of 4 KiB + one 256 MiB file hashed and chunked in 1.33 s
-MEASURE throughput: 272531456 bytes in 1001 files synced in 8.92 s = 29.1 MiB/s overall; large file alone 1.51 s = 169.0 MiB/s
-MEASURE memory: peak working set alpha (sender) 20152320 bytes, bravo (receiver) 23089152 bytes; alpha after start 10895360 bytes
+MEASURE startup: alpha ready in Some(9) ms, bravo ready in Some(4) ms
+MEASURE index: 1000 files of 4 KiB + one 256 MiB file hashed and chunked in 1.30 s
+MEASURE throughput: 272531456 bytes in 1001 files synced in 16.21 s = 16.0 MiB/s overall; large file alone 2.12 s = 120.9 MiB/s
+MEASURE memory: peak working set alpha (sender) 19644416 bytes, bravo (receiver) 21962752 bytes; alpha after start 10903552 bytes
 test measure_throughput_memory_and_startup ... ok
 
-test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 8 filtered out; finished in 21.98s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 8 filtered out; finished in 31.27s
 
--- exit code 0 after 32 s
+-- exit code 0 after 42 s
 
 ================================================================================
 == 4. web UI end to end (Chrome, release build)
-== $ node tests/ui/ui_e2e.mjs --bin target/release/ronin-mesh.exe --shots docs/screenshots
+== $ node tests/ui/ui_e2e.mjs --bin target/release/ronin-mesh.exe
 ================================================================================
 ok    three daemons start
 ok    pairing through the API (alpha-bravo, bravo-charlie)
@@ -175,13 +175,13 @@ ok    folders sync between three devices
 ok    a conflict appears on alpha
 ok    without its token the page explains how to open it
 ok    the token leaves the address bar
-ok    the invitation shows an eight-digit code  (9022-3341)
-ok    both devices show the same six digits  (907 243)
+ok    the invitation shows an eight-digit code  (6986-1168)
+ok    both devices show the same six digits  (236 228)
 ok    the accept button has keyboard focus
 ok    charlie confirms with the digits typed from alpha's screen
 ok    a folder shared after pairing through the page syncs
 ok    transfer markers move along the line
-ok    upload to bravo stays near its 1 MiB/s limit  (0.986 MiB/s mean over 75 samples)
+ok    upload to bravo stays near its 1 MiB/s limit  (0.983 MiB/s mean over 75 samples)
 ok    bravo's page shows the transfer in progress
 ok    Tab reaches the skip link, the sections and the pairing buttons  (A:Skip to the content | A:Network | A:Folders | A:Conflicts 1 | A:History | A:Bandwidth | BUTTON:Invite a device | BUTTON:Join a device)
 ok    every focused control shows a focus outline of 2 px or more  (0 without)

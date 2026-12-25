@@ -37,8 +37,8 @@
     "file hashing: BLAKE3 per chunk and per file; forged chunks refused, real ones accepted (unit tests, tests/peer_boundaries.rs)",
     "incremental synchronization: FastCDC chunks and incremental index exchange; 100 bytes inserted into a 4 MiB file transferred 35,837 bytes and reused 4,158,567; a rename transferred 0 bytes of content (tests/e2e.rs)",
     "conflict resolution: concurrent edits keep both versions under a deterministic rule, the conflict is listed on every device and resolved with keep-current, keep-copy or keep-both from the CLI, API or web UI; an edit beats a concurrent deletion (tests/e2e.rs, tests/ui/ui_e2e.mjs)",
-    "transfer resumption: a receiver killed a third of the way through a 48 MiB file resumed from 16,575,900 acknowledged bytes; between 587,464 and 699,196 bytes were sent twice (tests/e2e.rs)",
-    "bandwidth limits: token bucket per device or as a default, changed live; 12 MiB at a 2 MiB/s limit ran at 100.7 % of the limit, and the browser test measured 0.986 MiB/s against 1 MiB/s (tests/e2e.rs, tests/ui/ui_e2e.mjs)",
+    "transfer resumption: a receiver killed a third of the way through a 48 MiB file resumed from 16,575,900 acknowledged bytes; between 402,209 and 550,242 bytes were sent twice (tests/e2e.rs)",
+    "bandwidth limits: token bucket per device or as a default, changed live; 12 MiB at a 2 MiB/s limit ran at 100.9 % of the limit (one run on a busy machine reached only 66.7 %, see docs/MEASUREMENTS.md), and the browser test measured 0.983 MiB/s against 1 MiB/s (tests/e2e.rs, tests/ui/ui_e2e.mjs)",
     "local network discovery over loopback UDP beacons: devices see each other and pair by device id (tests/e2e.rs, examples/three-devices.sh)",
     "synchronization history: every change, decision, connection and refusal with bytes transferred, reused and resumed, in the CLI, API and web UI timeline (tests/e2e.rs, tests/ui/ui_e2e.mjs, docs/screenshots/04-history.png)",
     "two and three devices end to end: create, modify, rename, delete; files relayed through a common peer; syncing continues when one device is gone (tests/e2e.rs, examples/three-devices.sh)",
@@ -60,7 +60,7 @@
   ],
   "known_limitations": [
     "no NAT traversal, relays or global discovery: devices must reach each other directly",
-    "files are fetched one at a time, so many small files are slow (about 7 ms per 4 KiB file over loopback)",
+    "files are fetched one at a time, so many small files are slow (7 to 14 ms per 4 KiB file over loopback in the measured runs)",
     "empty directories, permissions, extended attributes and symbolic links are not synced; no ignore patterns",
     "a rename is recorded as a new file plus a deletion (content reused, not re-sent)",
     "the device key and API token are plain files protected only by the home directory's permissions",
@@ -88,7 +88,7 @@
     "passed": 104,
     "failed": 0,
     "skipped": 0,
-    "command": "bash scripts/run-all-tests.sh --shots docs/screenshots",
+    "command": "bash scripts/run-all-tests.sh",
     "log": "tests/last-run.txt",
     "date": "2026-12-25"
   },
@@ -151,49 +151,49 @@
     },
     {
       "metric": "bytes sent twice after the receiver is killed mid-transfer",
-      "value": "between 587,464 and 699,196 bytes of a 50,331,648-byte file; 16,575,900 bytes reused from the partial file",
-      "method": "tests/e2e.rs a_transfer_resumes_after_the_receiver_is_killed (upload held at 8 MiB/s, process killed at one third)",
+      "value": "between 402,209 and 550,242 bytes of a 50,331,648-byte file (run at d7ea7be: 587,464 to 699,196); 16,575,900 bytes reused from the partial file",
+      "method": "tests/e2e.rs a_transfer_resumes_after_the_receiver_is_killed (upload held at 8 MiB/s, process killed at one third), debug build, final run at commit 077f358 (tests/last-run.txt)",
       "date": "2026-12-25"
     },
     {
       "metric": "achieved rate under a 2 MiB/s upload limit",
-      "value": "2,110,873 B/s (100.7 % of the limit) for 12 MiB",
-      "method": "tests/e2e.rs the_upload_limit_holds: file size over the time from transfer start to completion on the receiver",
+      "value": "2,115,842 B/s (100.9 % of the limit) for 12 MiB; 100.7 % at d7ea7be; once 66.7 % in a fresh clone right after a full build, then 101.0, 100.8 and 90.2 % in the same clone",
+      "method": "tests/e2e.rs the_upload_limit_holds: file size over the time from transfer start to completion on the receiver, debug build",
       "date": "2026-12-25"
     },
     {
       "metric": "achieved rate under a 1 MiB/s upload limit (web UI test)",
-      "value": "0.986 MiB/s mean over 75 half-second samples",
-      "method": "tests/ui/ui_e2e.mjs, release build, 64 MiB file",
+      "value": "0.983 MiB/s mean over 75 half-second samples (0.986 at d7ea7be)",
+      "method": "tests/ui/ui_e2e.mjs, release build, 64 MiB file, samples above 64 KiB/s",
       "date": "2026-12-25"
     },
     {
       "metric": "throughput, one 256 MiB file",
-      "value": "169.0 MiB/s (an earlier run the same day: 111.0 MiB/s)",
-      "method": "tests/e2e.rs measure_throughput_memory_and_startup, release build, both devices on one machine over loopback",
+      "value": "120.9 MiB/s (earlier runs the same day: 169.0 and 111.0 MiB/s)",
+      "method": "tests/e2e.rs measure_throughput_memory_and_startup, release build, both devices on one shared machine over loopback, final run at commit 077f358",
       "date": "2026-12-25"
     },
     {
       "metric": "throughput, 1,000 files of 4 KiB plus the 256 MiB file",
-      "value": "29.1 MiB/s overall, 8.92 s for 272,531,456 bytes (earlier run: 17.0 MiB/s)",
+      "value": "16.0 MiB/s overall, 16.21 s for 272,531,456 bytes (earlier runs: 29.1 and 17.0 MiB/s)",
       "method": "same test",
       "date": "2026-12-25"
     },
     {
       "metric": "indexing 1,000 files of 4 KiB plus a 256 MiB file",
-      "value": "1.33 s (earlier run: 1.93 s)",
+      "value": "1.30 s (earlier runs: 1.33 s and 1.93 s)",
       "method": "same test, from add-folder to the folder-indexed history event",
       "date": "2026-12-25"
     },
     {
       "metric": "peak memory while syncing that set",
-      "value": "sender 20,152,320 bytes, receiver 23,089,152 bytes (PeakWorkingSet64); 10,895,360 bytes after start",
+      "value": "sender 19,644,416 bytes, receiver 21,962,752 bytes (PeakWorkingSet64); 10,903,552 bytes after start",
       "method": "same test, PowerShell Get-Process",
       "date": "2026-12-25"
     },
     {
       "metric": "daemon start to ready, empty index",
-      "value": "3 to 4 ms (earlier run: 6 to 8 ms)",
+      "value": "4 to 9 ms (earlier runs: 3 to 4 ms and 6 to 8 ms)",
       "method": "time printed by the daemon from Node::start to the API socket bound; process creation not included",
       "date": "2026-12-25"
     }
