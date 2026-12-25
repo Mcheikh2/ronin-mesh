@@ -221,11 +221,7 @@ fn a_transfer_resumes_after_the_receiver_is_killed() {
     // Alpha's count of bytes sent to bravo (wire bytes, including protocol overhead): an upper bound
     // on what bravo received before it died.
     std::thread::sleep(Duration::from_millis(1200));
-    let b_id_short = {
-        let s = a.state();
-        s.peers.iter().find(|p| p.name == "bravo").map(|p| p.bytes_out).unwrap()
-    };
-    let sent_upper = b_id_short;
+    let sent_upper = a.state().peers.iter().find(|p| p.name == "bravo").map(|p| p.bytes_out).unwrap();
     a.set_limit(0, None);
     b.start();
     wait_until("bravo finishes the file", Duration::from_secs(120), || b.read("video.bin").as_deref() == Some(&data[..]));
@@ -238,6 +234,7 @@ fn a_transfer_resumes_after_the_receiver_is_killed() {
     assert!(resumed + 4 * MIB >= fetched_before, "at most a few MiB were lost: resumed {resumed}, had {fetched_before}");
     let resent_low = (fetched_before + fetched_after).saturating_sub(size as u64);
     let resent_high = (sent_upper + fetched_after).saturating_sub(size as u64);
+    assert!(resent_low <= resent_high, "alpha's byte count ({sent_upper}) is below what bravo had received");
     record(&format!(
         "resume: {size} byte file, receiver killed after {fetched_before} bytes (sampled); after restart {resumed} bytes \
          resumed from the partial file and {fetched_after} bytes fetched; bytes sent twice between {resent_low} and \

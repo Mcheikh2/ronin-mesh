@@ -151,8 +151,10 @@ pub struct TransferProgress {
 pub struct RateHistory {
     /// (time ms, upload bytes/s, download bytes/s)
     pub samples: std::collections::VecDeque<(i64, f64, f64)>,
-    pub bytes_out: u64,
-    pub bytes_in: u64,
+    /// Bytes sent and received over this peer's connections that have ended; the live connection's
+    /// own counters are added when the totals are read.
+    pub closed_out: u64,
+    pub closed_in: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -790,6 +792,13 @@ async fn run_peer(
             conns.remove(&peer.device_id);
         }
     }
+    {
+        // After the connection left the map, so its bytes are never counted twice.
+        let mut rates = inner.rates.lock().expect("rates lock");
+        let entry = rates.entry(peer.device_id.clone()).or_default();
+        entry.closed_out += conn.bytes_out.load(Ordering::Relaxed);
+        entry.closed_in += conn.bytes_in.load(Ordering::Relaxed);
+    }
     for f in inner.folder_list() {
         f.wake_puller.notify_one();
     }
@@ -1112,8 +1121,6 @@ async fn rate_sampler(inner: Arc<Inner>) {
                     entry.samples.pop_front();
                 }
             }
-            entry.bytes_out += out - lo;
-            entry.bytes_in += inn - li;
             last.insert(c.conn_id, (out, inn, now));
         }
         last.retain(|k, _| live.contains(k));

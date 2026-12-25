@@ -2,7 +2,7 @@
 name = "ronin-mesh"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.88"
+rust-version = "1.91"
 license = "Apache-2.0"
 description = "Peer-to-peer folder synchronisation: Noise-encrypted links, short-code pairing with a short authentication string, content-defined chunking, version vectors and resumable transfers."
 readme = "README.md"
