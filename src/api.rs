@@ -545,6 +545,11 @@ async fn post_limit(State(st): State<Arc<ApiState>>, body: Bytes) -> ApiResult<A
     let inner = &st.inner;
     let detail = match &req.peer {
         None => {
+            // Written to config.toml too (atomically), so the default survives a restart the way
+            // per-device limits, kept in the index, already did.
+            let mut cfg = inner.home.load_config()?;
+            cfg.limits.upload_bytes_per_sec = req.bytes_per_sec;
+            inner.home.save_config(&cfg)?;
             inner
                 .default_limit
                 .store(req.bytes_per_sec, std::sync::atomic::Ordering::Relaxed);

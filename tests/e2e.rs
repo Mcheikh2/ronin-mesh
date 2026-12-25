@@ -326,6 +326,63 @@ fn a_transfer_resumes_after_the_receiver_is_killed() {
     b.stop();
 }
 
+/// The other half of resumption: the sending device dies mid-transfer while the receiver keeps
+/// running, then comes back. Also checks that a default upload limit set through the API survives the
+/// sender's restart (it used to live only in memory).
+#[test]
+fn a_transfer_resumes_after_the_sender_is_killed() {
+    let _p = ports_lock();
+    let (mut a, mut b) = two("resume-sender");
+    let size = 48 * MIB as usize;
+    let data = pseudo_random(size, 13);
+    a.write("video.bin", &data);
+    a.set_limit(8 * MIB, None);
+    a.add_folder("media");
+    b.add_folder("media");
+    let mut fetched_before = 0;
+    wait_until("bravo is a third of the way through", Duration::from_secs(60), || {
+        let s = b.state();
+        if let Some(t) = s.transfers.iter().find(|t| t.path == "video.bin") {
+            fetched_before = t.fetched;
+            t.done * 3 >= t.size
+        } else {
+            false
+        }
+    });
+    a.kill();
+    let killed_at = Instant::now();
+    std::thread::sleep(Duration::from_millis(1500));
+    assert!(b.read("video.bin").is_none(), "nothing half-written reaches the folder");
+    a.start();
+    assert_eq!(
+        a.state().default_limit_bps,
+        8 * MIB,
+        "the default limit set through the API survives a restart"
+    );
+    a.set_limit(0, None);
+    wait_until("bravo finishes the file", Duration::from_secs(120), || {
+        b.read("video.bin").as_deref() == Some(&data[..])
+    });
+    let ev = b.event("remote-create", "video.bin").expect("history of the transfer");
+    let fetched_after = ev.bytes_fetched.unwrap();
+    let resumed = ev.bytes_resumed.unwrap_or(0);
+    let reused = ev.bytes_reused.unwrap_or(0);
+    assert_eq!(fetched_after + resumed + reused, size as u64);
+    assert!(resumed > 0, "the partial file was used");
+    assert!(
+        resumed + 4 * MIB >= fetched_before,
+        "at most a few MiB were lost: resumed {resumed}, had {fetched_before}"
+    );
+    record(&format!(
+        "resume (sender killed): {size} byte file, sender killed after bravo had {fetched_before} bytes (sampled); \
+         after the sender restarted {resumed} bytes were kept from the partial file and {fetched_after} bytes \
+         fetched; kill to finish {:.1} s",
+        killed_at.elapsed().as_secs_f64()
+    ));
+    a.stop();
+    b.stop();
+}
+
 #[test]
 fn the_upload_limit_holds() {
     let _p = ports_lock();
