@@ -427,7 +427,7 @@ pub fn conflict_list(inner: &Inner, all: bool) -> Result<Vec<db::ConflictRow>> {
 }
 
 fn transfer_detail(maker: &str, source: &str, size: u64, f: &Fetched) -> String {
-    let mut s = format!("{} file; {} sent, {} reused", format_bytes(size), format_bytes(f.fetched), format_bytes(f.reused));
+    let mut s = format!("{} file; {} transferred, {} reused", format_bytes(size), format_bytes(f.fetched), format_bytes(f.reused));
     if f.resumed > 0 {
         s.push_str(&format!(", {} already on disk from an interrupted transfer", format_bytes(f.resumed)));
     }

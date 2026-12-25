@@ -1,14 +1,14 @@
 // End-to-end test of the real web UI, driven in the installed Google Chrome with playwright-core.
 //
-//   node tests/ui/ui_e2e.mjs [--bin target/release/ronin-mesh.exe] [--shots docs/screenshots] [--keep]
+//   node tests/ui/ui_e2e.mjs [--bin target/release/ronin-mesh.exe] [--shots docs/screenshots]
 //
 // It starts three daemons on 127.0.0.1 (web UI 47220-47222, sync 47223-47225, discovery 47226-47228)
 // with homes and folders under .scratch/ui/, builds a scenario through the HTTP API (pairing, shared
 // folders, a conflict, a transfer under an upload limit), then uses alpha's page like a person:
 // pairs charlie through the dialog (the code and the six digits are read from the page and typed
 // into charlie's CLI), checks keyboard focus, labels and contrast, captures screenshots, resolves a
-// conflict and sets a limit through the forms. Every process it started is stopped at the end unless
-// --keep is given (then their PIDs are in .scratch/ui/pids.txt).
+// conflict and sets a limit through the forms. Every process it started is stopped at the end; the
+// devices' homes and folders stay in .scratch/ui/ for inspection until the next run.
 //
 // Exit code 0 when every check passed. Console errors on the page count as failures.
 
@@ -94,7 +94,7 @@ class Device {
     const p = this.proc;
     this.proc = null;
     try { await this.api("/api/shutdown", {}); } catch { /* already gone */ }
-    const done = await Promise.race([new Promise((r) => p.once("exit", () => r(true))), sleep(10000).then(() => false)]);
+    const done = p.exitCode !== null || await Promise.race([new Promise((r) => p.once("exit", () => r(true))), sleep(10000).then(() => false)]);
     if (!done) p.kill();
   }
   write(rel, data) {
@@ -401,12 +401,7 @@ try {
   if (errors.length) console.error("page errors:\n  " + errors.join("\n  "));
 } finally {
   if (browser) await browser.close();
-  if (args.keep) {
-    fs.writeFileSync(path.join(scratch, "pids.txt"), devices.filter((d) => d.proc).map((d) => d.name + " " + d.proc.pid).join("\n") + "\n");
-    console.log("kept running; PIDs in " + path.join(scratch, "pids.txt"));
-  } else {
-    for (const d of devices) await d.stop();
-  }
+  for (const d of devices) await d.stop();
 }
 const bad = results.filter((r) => !r.ok).length;
 console.log("\nui_e2e: " + (results.length - bad) + " passed, " + bad + " failed" + (failed ? ", aborted" : ""));

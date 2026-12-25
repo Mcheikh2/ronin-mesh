@@ -347,14 +347,16 @@ function renderMap() {
     (moving ? "; " + plural(moving, "file", "files") + " arriving" : "") +
     (state.conflicts_open ? "; " + plural(state.conflicts_open, "open conflict", "open conflicts") : "") + ".";
   const legend = $("legend");
-  legend.replaceChildren(
-    ...state.folders.map((f) => {
-      const sw = h("span", { class: "swatch", "aria-hidden": "true" });
-      sw.style.background = colorOf(f.id);
-      return h("li", {}, sw, f.id);
-    }),
-    h("li", {}, h("span", { class: "swatch offered", "aria-hidden": "true" }), "offered, not added there"),
-  );
+  const keys = state.folders.map((f) => {
+    const sw = h("span", { class: "swatch", "aria-hidden": "true" });
+    sw.style.background = colorOf(f.id);
+    return h("li", {}, sw, f.id);
+  });
+  // The dashed key only when a dashed line is on the map.
+  if (peers.some((p) => !(p.connected && p.syncing.length) && p.offered.length)) {
+    keys.push(h("li", {}, h("span", { class: "swatch offered", "aria-hidden": "true" }), "offered, not added there"));
+  }
+  legend.replaceChildren(...keys);
 }
 
 // ---- devices -----------------------------------------------------------------------------------

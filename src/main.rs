@@ -371,7 +371,7 @@ fn print_status(s: &StateView) {
         for t in &s.transfers {
             let pct = if t.size == 0 { 100.0 } else { t.done as f64 * 100.0 / t.size as f64 };
             println!(
-                "  {}/{} from {}  {:.0}%  sent {}, reused {}, resumed {}",
+                "  {}/{} from {}  {:.0}%  transferred {}, reused {}, resumed {}",
                 t.folder,
                 t.path,
                 t.peer_name.clone().unwrap_or_else(|| "-".into()),
@@ -394,14 +394,20 @@ fn print_event(e: &HistoryEvent) {
         _ => String::new(),
     };
     let who = e.device_name.clone().unwrap_or_default();
-    println!(
-        "{}  {:<17} {:<34} {:<10} {}",
-        format_utc(e.at_ms),
-        e.kind,
-        place,
-        who,
-        e.detail.clone().unwrap_or_default()
-    );
+    let mut detail = e.detail.clone().unwrap_or_default();
+    // Received files already say what was transferred and reused in their detail.
+    let described = matches!(e.kind.as_str(), "remote-create" | "remote-modify");
+    if let Some(sent) = e.bytes_fetched.filter(|_| !described) {
+        let mut bytes = format!("transferred {}", format_bytes(sent));
+        if let Some(r) = e.bytes_reused.filter(|r| *r > 0) {
+            bytes.push_str(&format!(", reused {}", format_bytes(r)));
+        }
+        if let Some(r) = e.bytes_resumed.filter(|r| *r > 0) {
+            bytes.push_str(&format!(", resumed {}", format_bytes(r)));
+        }
+        detail = if detail.is_empty() { bytes } else { format!("{detail} ({bytes})") };
+    }
+    println!("{}  {:<17} {:<34} {:<10} {}", format_utc(e.at_ms), e.kind, place, who, detail);
 }
 
 fn find_session(v: &PairingView, id: u64) -> Option<&SessionView> {
