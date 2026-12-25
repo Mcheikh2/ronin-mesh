@@ -4,6 +4,29 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [semantic versioning](https://semver.org/).
 
+## [0.1.1] - 2026-12-25
+
+Fixes from the first independent review (wave 2, see [VERIFICATION.md](VERIFICATION.md)). Use 0.1.1, not
+0.1.0: in 0.1.0 a paired device could write outside a shared folder that contains a link.
+
+### Fixed
+
+- **Security:** a paired device could write files outside a shared folder through a symbolic link or a
+  junction inside it (for example `docs -> C:\Users\me`). A path that passes through a link below the
+  folder root is now refused before anything is written, renamed or deleted, and the folder shows why.
+- File names with C1 control characters (U+0080 to U+009F) are refused like the other control characters.
+- A version counter a peer pushed to the maximum no longer crashes a debug build or wraps around to an
+  older-looking value in a release build.
+- A folder added while a rate-limited link was busy now still asks that peer for its index; the request
+  used to be dropped when the send queue was full, until the connection was replaced.
+- The default upload limit set with `ronin-mesh limit <rate>` (or the UI) is saved in `config.toml` and
+  survives a restart; it used to last only until the daemon stopped.
+
+### Added
+
+- A test for each fix above, and an end-to-end test that kills the sending device mid-transfer.
+- `scripts/review-qa.sh`: the review's manual QA of two devices from the CLI and the API (Windows only).
+
 ## [0.1.0] - 2026-12-25
 
 First release. Alpha: tested on Windows 11 with every device on `127.0.0.1`.

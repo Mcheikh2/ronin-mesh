@@ -12,9 +12,10 @@ It is one Rust binary that is the daemon, the command line and a local web UI.
 
 ![The network: devices are stations, each shared folder is a coloured line, markers move along a line while chunks travel](docs/screenshots/02-network-syncing.png)
 
-> **Status: alpha (0.1.0).** Every feature below is exercised by automated tests, but only on one
+> **Status: alpha (0.1.1).** Every feature below is exercised by automated tests, but only on one
 > Windows 11 machine, with all devices on `127.0.0.1`. Syncing between two physical machines on a real
-> network has not been tried. Not security-audited (see [SECURITY.md](SECURITY.md)).
+> network has not been tried. Not security-audited (see [SECURITY.md](SECURITY.md)); one independent
+> review found and fixed a hole in 0.1.0 ([VERIFICATION.md](VERIFICATION.md)).
 
 ## Why
 
@@ -55,7 +56,7 @@ gives the command that produced each one.
 
 ## Install
 
-**Windows x64, prebuilt:** unzip `ronin-mesh-0.1.0-windows-x64.zip` anywhere; it contains
+**Windows x64, prebuilt:** unzip `ronin-mesh-0.1.1-windows-x64.zip` anywhere; it contains
 `ronin-mesh.exe` and the licence files. Check it against `SHA256SUMS.txt`. The binary is not signed, so
 Windows SmartScreen may warn the first time.
 
