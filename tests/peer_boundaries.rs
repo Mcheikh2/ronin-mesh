@@ -1,0 +1,364 @@
+//! What another device can and cannot do to a running daemon. A fake device written with the
+//! library pairs with a real daemon through the real pairing protocol, then misbehaves:
+//!
+//! * a device that is not paired gets nothing, whatever it sends;
+//! * a paired device cannot write outside the shared folder (hostile paths are refused);
+//! * a paired device cannot plant content that does not match the announced hashes;
+//! * a paired device reads only the folders shared with it, and only chunks of those folders.
+
+mod common;
+
+use std::{collections::HashMap, time::Duration};
+
+use common::*;
+use ronin_mesh::{
+    api::{Ack, InvitationView, PairingView},
+    chunker::{self, ChunkRef},
+    ids::Identity,
+    noise::{self, Receiver, Sender},
+    pairing,
+    proto::{FileEntry, FolderAnnounce, Message},
+    util::now_ms,
+    vv::VersionVector,
+};
+use serde_json::json;
+use tokio::{
+    net::{
+        TcpStream,
+        tcp::{OwnedReadHalf, OwnedWriteHalf},
+    },
+    sync::oneshot,
+};
+
+fn block<T>(f: impl FnOnce() -> T) -> T {
+    tokio::task::block_in_place(f)
+}
+
+struct Fake {
+    id: Identity,
+    name: String,
+}
+
+type Rx = Receiver<OwnedReadHalf>;
+type Tx = Sender<OwnedWriteHalf>;
+
+impl Fake {
+    fn new(name: &str) -> Fake {
+        Fake { id: Identity::generate().unwrap(), name: name.into() }
+    }
+
+    fn device_id(&self) -> String {
+        self.id.device_id().to_string()
+    }
+
+    async fn open(&self, node: &Node) -> (Rx, Tx) {
+        let stream = TcpStream::connect(node.sync_addr()).await.unwrap();
+        let (mut rd, mut wr) = stream.into_split();
+        let est = noise::initiate(&mut rd, &mut wr, &self.id).await.unwrap();
+        (est.receiver(rd), est.sender(wr))
+    }
+
+    /// Pairs with `node` through the real protocol: the node opens an invitation, the fake joins with
+    /// the code, the strings are compared, and both accept.
+    async fn pair(&self, node: &Node) {
+        let inv: InvitationView = block(|| node.client().post("/api/pair/invite", &json!({})).unwrap());
+        let stream = TcpStream::connect(node.sync_addr()).await.unwrap();
+        let (mut rd, mut wr) = stream.into_split();
+        let est = noise::initiate(&mut rd, &mut wr, &self.id).await.unwrap();
+        let (mut rx, mut tx) = (est.receiver(rd), est.sender(wr));
+        let v = pairing::run_joiner(&mut rx, &mut tx, &est, self.id.public(), &self.name, None, &inv.code).await.unwrap();
+        let (decide, decision) = oneshot::channel();
+        decide.send(true).unwrap();
+        let exchange = tokio::spawn(async move {
+            pairing::exchange_decisions(&mut rx, &mut tx, decision, Duration::from_secs(20)).await.unwrap()
+        });
+        block(|| {
+            let c = node.client();
+            let mut id = 0;
+            wait_until("the node shows the string", Duration::from_secs(10), || {
+                let p: PairingView = c.get("/api/pair").unwrap();
+                match p.sessions.iter().find(|s| s.phase == "awaiting-decision" && s.local_decision.is_none()) {
+                    Some(s) => {
+                        assert_eq!(s.sas.as_deref(), Some(v.sas.as_str()));
+                        id = s.id;
+                        true
+                    }
+                    None => false,
+                }
+            });
+            let _: Ack = c.post(&format!("/api/pair/{id}/decision"), &json!({ "accept": true })).unwrap();
+        });
+        assert!(exchange.await.unwrap(), "both accepted");
+    }
+
+    /// Connects as a paired device: sends Hello with `folders`, returns the node's announced folders.
+    async fn connect(&self, node: &Node, folders: Vec<FolderAnnounce>) -> (Rx, Tx, Vec<FolderAnnounce>) {
+        let (mut rx, mut tx) = self.open(node).await;
+        tx.send(&Message::Hello { name: self.name.clone(), listen_port: None, folders }, None).await.unwrap();
+        let theirs = match tokio::time::timeout(Duration::from_secs(5), rx.recv()).await.unwrap().unwrap() {
+            Message::Hello { folders, .. } => folders,
+            other => panic!("expected Hello, got {other:?}"),
+        };
+        (rx, tx, theirs)
+    }
+
+    fn entry(&self, path: &str, content: &[u8]) -> FileEntry {
+        let m = chunker::chunk_bytes(content);
+        let mut version = VersionVector::new();
+        version.increment(self.id.short_id(), 1);
+        FileEntry {
+            path: path.into(),
+            sequence: 1,
+            version,
+            deleted: false,
+            size: m.size,
+            hash: Some(m.hash),
+            chunks: m.chunks,
+            modified_ms: now_ms(),
+            modified_by: self.id.short_id(),
+        }
+    }
+}
+
+/// Reads messages until `pred` matches one (returned) or the connection ends (None) or time runs out.
+async fn until(rx: &mut Rx, secs: u64, mut pred: impl FnMut(&Message) -> bool) -> Option<Message> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(secs);
+    loop {
+        match tokio::time::timeout_at(deadline, rx.recv()).await {
+            Ok(Ok(m)) if pred(&m) => return Some(m),
+            Ok(Ok(_)) => continue,
+            Ok(Err(_)) => return None,
+            Err(_) => panic!("nothing conclusive within {secs} s"),
+        }
+    }
+}
+
+fn announce(folder: &str) -> FolderAnnounce {
+    FolderAnnounce { folder: folder.into(), index_id: 1, max_sequence: 1 }
+}
+
+fn start(name: &str) -> (std::path::PathBuf, Node) {
+    let dir = scratch(name);
+    let mut node = Node::init(&dir, 0, "target", &["--discovery", "off"]);
+    node.start();
+    (dir, node)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unpaired_device_gets_nothing() {
+    let _p = ports_lock();
+    let (_dir, mut node) = start("unpaired");
+    node.write("secret.txt", b"not for strangers\n");
+    block(|| node.add_folder("docs"));
+    let stranger = Fake::new("stranger");
+
+    // Speaking as if paired: the node closes the connection without a word.
+    let (mut rx, mut tx) = stranger.open(&node).await;
+    tx.send(&Message::Hello { name: "stranger".into(), listen_port: None, folders: vec![announce("docs")] }, None)
+        .await
+        .unwrap();
+    let _ = tx.send(&Message::IndexRequest { folder: "docs".into(), since: 0 }, None).await;
+    assert!(until(&mut rx, 5, |_| true).await.is_none(), "a stranger must receive nothing");
+
+    // Asking to pair without an open invitation: refused.
+    let (mut rx, mut tx) = stranger.open(&node).await;
+    tx.send(&Message::PairHello { name: "stranger".into(), listen_port: None }, None).await.unwrap();
+    match until(&mut rx, 5, |_| true).await {
+        Some(Message::PairFailed { reason }) => assert!(reason.contains("invitation"), "{reason}"),
+        other => panic!("expected PairFailed, got {other:?}"),
+    }
+    let st = block(|| node.state());
+    assert!(st.peers.is_empty());
+    node.stop();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hostile_paths_from_a_paired_device_are_refused() {
+    let _p = ports_lock();
+    let (dir, mut node) = start("hostile-paths");
+    node.write("existing.txt", b"original\n");
+    block(|| node.add_folder("docs"));
+    let mallory = Fake::new("mallory");
+    mallory.pair(&node).await;
+
+    let hostile = [
+        "../escape.txt",
+        "..\\escape.txt",
+        "/escape.txt",
+        "C:/escape.txt",
+        "C:escape.txt",
+        "a/../../escape.txt",
+        "a/b/../../../escape.txt",
+        "CON",
+        "aux.txt",
+        "nul.tar.gz",
+        "a//b.txt",
+        "./a.txt",
+        "a/./b.txt",
+        ".rmesh-tmp/planted.part",
+        "a\u{0}b.txt",
+        "name.",
+        "name ",
+        "x:stream",
+        "what?.txt",
+        "",
+    ];
+    for path in hostile {
+        let (mut rx, mut tx, _) = mallory.connect(&node, vec![announce("docs")]).await;
+        let req = until(&mut rx, 5, |m| matches!(m, Message::IndexRequest { .. })).await;
+        assert!(req.is_some(), "the node asks for mallory's index");
+        let entry = mallory.entry(path, b"pwned\n");
+        tx.send(&Message::IndexUpdate { folder: "docs".into(), index_id: 1, max_sequence: 1, entries: vec![entry] }, None)
+            .await
+            .unwrap();
+        // The node drops the connection.
+        assert!(until(&mut rx, 5, |m| matches!(m, Message::ChunkRequest { .. })).await.is_none(), "{path:?} was accepted");
+    }
+    let refused = block(|| node.history()).into_iter().filter(|e| e.kind == "index-refused").count();
+    assert_eq!(refused, hostile.len(), "every hostile path is recorded");
+    assert!(!dir.join("escape.txt").exists());
+    assert!(!dir.join("target-home").join("escape.txt").exists());
+    assert_eq!(node.files(), vec!["existing.txt".to_string()]);
+    // Entries whose chunk list does not add up are refused too.
+    let (mut rx, mut tx, _) = mallory.connect(&node, vec![announce("docs")]).await;
+    until(&mut rx, 5, |m| matches!(m, Message::IndexRequest { .. })).await.unwrap();
+    let mut lying = mallory.entry("liar.txt", b"twelve bytes");
+    lying.size = 1 << 40;
+    tx.send(&Message::IndexUpdate { folder: "docs".into(), index_id: 1, max_sequence: 1, entries: vec![lying] }, None)
+        .await
+        .unwrap();
+    assert!(until(&mut rx, 5, |m| matches!(m, Message::ChunkRequest { .. })).await.is_none());
+    node.stop();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn forged_chunks_are_refused_and_real_ones_accepted() {
+    let _p = ports_lock();
+    let (_dir, mut node) = start("forged-chunks");
+    block(|| node.add_folder("docs"));
+    let mallory = Fake::new("mallory");
+    mallory.pair(&node).await;
+    let content = pseudo_random(200 * 1024, 5);
+    let entry = mallory.entry("gift.bin", &content);
+    let pieces: HashMap<[u8; 32], Vec<u8>> = {
+        let offs = chunker::offsets(&entry.chunks);
+        entry.chunks.iter().zip(offs).map(|(c, o): (&ChunkRef, u64)| (c.hash, content[o as usize..o as usize + c.len as usize].to_vec())).collect()
+    };
+    let (mut rx, mut tx, _) = mallory.connect(&node, vec![announce("docs")]).await;
+    until(&mut rx, 5, |m| matches!(m, Message::IndexRequest { .. })).await.unwrap();
+    tx.send(&Message::IndexUpdate { folder: "docs".into(), index_id: 1, max_sequence: 1, entries: vec![entry.clone()] }, None)
+        .await
+        .unwrap();
+    // First round: answer every chunk request with bytes of the right length but the wrong content.
+    let mut forged = 0;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while tokio::time::Instant::now() < deadline {
+        match tokio::time::timeout_at(deadline, rx.recv()).await {
+            Ok(Ok(Message::ChunkRequest { id, len, .. })) => {
+                forged += 1;
+                tx.send(&Message::ChunkData { id, data: vec![0x41; len as usize] }, None).await.unwrap();
+            }
+            Ok(Ok(Message::Ping)) => {
+                tx.send(&Message::Pong, None).await.unwrap();
+            }
+            Ok(Ok(_)) => {}
+            Ok(Err(e)) => panic!("connection ended: {e}"),
+            Err(_) => break,
+        }
+    }
+    assert!(forged > 0, "the node asked for chunks");
+    assert!(node.read("gift.bin").is_none(), "forged content must never reach the folder");
+    // Then answer honestly: the node retries and accepts.
+    let honest = tokio::spawn(async move {
+        loop {
+            match rx.recv().await {
+                Ok(Message::ChunkRequest { id, hash, .. }) => {
+                    let msg = match pieces.get(&hash) {
+                        Some(d) => Message::ChunkData { id, data: d.clone() },
+                        None => Message::ChunkMissing { id },
+                    };
+                    if tx.send(&msg, None).await.is_err() {
+                        return;
+                    }
+                }
+                Ok(Message::Ping) => {
+                    let _ = tx.send(&Message::Pong, None).await;
+                }
+                Ok(_) => {}
+                Err(_) => return,
+            }
+        }
+    });
+    block(|| {
+        wait_until("the real content arrives", Duration::from_secs(60), || node.read("gift.bin").as_deref() == Some(&content[..]))
+    });
+    honest.abort();
+    node.stop();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_device_reads_only_the_folders_shared_with_it() {
+    let _p = ports_lock();
+    let dir = scratch("shared-only");
+    let mut node = Node::init(&dir, 0, "target", &["--discovery", "off"]);
+    node.start();
+    let mallory = Fake::new("mallory");
+    let friend = Fake::new("friend");
+    mallory.pair(&node).await;
+    friend.pair(&node).await;
+    // "public" is shared with every paired device, "private" only with the friend.
+    let private_dir = dir.join("private-data");
+    std::fs::create_dir_all(&private_dir).unwrap();
+    let secret = pseudo_random(50_000, 9);
+    std::fs::write(private_dir.join("diary.bin"), &secret).unwrap();
+    node.write("hello.txt", b"public\n");
+    block(|| {
+        node.add_folder("public");
+        let _: serde_json::Value = node
+            .client()
+            .post("/api/folders", &json!({ "path": private_dir.to_str().unwrap(), "id": "private", "peers": [friend.device_id()] }))
+            .unwrap();
+        wait_until("the private folder is indexed", Duration::from_secs(20), || {
+            node.state().folders.iter().any(|f| f.id == "private" && f.files == 1)
+        });
+    });
+    let secret_chunk = chunker::chunk_bytes(&secret).chunks[0];
+
+    let (mut rx, mut tx, announced) = mallory.connect(&node, vec![announce("public"), announce("private")]).await;
+    let names: Vec<_> = announced.iter().map(|f| f.folder.as_str()).collect();
+    assert_eq!(names, vec!["public"], "mallory is not told about the private folder");
+    tx.send(&Message::IndexRequest { folder: "private".into(), since: 0 }, None).await.unwrap();
+    for (id, folder) in [(1u32, "private"), (2, "public")] {
+        tx.send(&Message::ChunkRequest { id, folder: folder.into(), hash: secret_chunk.hash, len: secret_chunk.len }, None)
+            .await
+            .unwrap();
+    }
+    let mut answers = HashMap::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while let Ok(Ok(m)) = tokio::time::timeout_at(deadline, rx.recv()).await {
+        match m {
+            Message::IndexUpdate { folder, .. } => assert_ne!(folder, "private", "private index leaked"),
+            Message::ChunkData { id, .. } => {
+                answers.insert(id, "data");
+            }
+            Message::ChunkMissing { id } => {
+                answers.insert(id, "missing");
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(answers.get(&1), Some(&"missing"), "private chunk through the private folder");
+    assert_eq!(answers.get(&2), Some(&"missing"), "private chunk through the public folder");
+
+    // The friend can read it.
+    let (mut rx, mut tx, announced) = friend.connect(&node, vec![announce("private")]).await;
+    assert!(announced.iter().any(|f| f.folder == "private"));
+    tx.send(&Message::ChunkRequest { id: 7, folder: "private".into(), hash: secret_chunk.hash, len: secret_chunk.len }, None)
+        .await
+        .unwrap();
+    match until(&mut rx, 5, |m| matches!(m, Message::ChunkData { id: 7, .. } | Message::ChunkMissing { id: 7 })).await {
+        Some(Message::ChunkData { data, .. }) => assert_eq!(chunker::hash_bytes(&data), secret_chunk.hash),
+        other => panic!("the friend should get the chunk, got {other:?}"),
+    }
+    node.stop();
+}

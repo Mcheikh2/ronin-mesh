@@ -46,6 +46,10 @@ pub const CHUNK_TIMEOUT: Duration = Duration::from_secs(120);
 pub const MAX_SERVING: usize = 256;
 /// Unauthenticated connections handled at once.
 pub const MAX_HANDSHAKES: usize = 16;
+/// A connection sends a `Ping` when it has sent nothing else for this long...
+pub const PING_EVERY: Duration = Duration::from_secs(30);
+/// ...and is closed when nothing at all arrived for this long (a peer that vanished without closing).
+pub const IDLE_TIMEOUT: Duration = Duration::from_secs(100);
 
 /// A folder's live state.
 pub struct FolderRt {
@@ -809,6 +813,7 @@ async fn writer_task(conn: Arc<PeerConn>, mut tx: Sender<OwnedWriteHalf>, mut ou
         let msg = tokio::select! {
             m = out.recv() => match m { Some(m) => m, None => break },
             _ = closed.changed() => break,
+            _ = tokio::time::sleep(PING_EVERY) => Message::Ping,
         };
         match tx.send(&msg, Some(&conn.bucket)).await {
             Ok(n) => {
@@ -836,6 +841,7 @@ async fn reader_loop(inner: &Arc<Inner>, conn: &Arc<PeerConn>, rx: &mut Receiver
             },
             _ = closed.changed() => return Ok(()),
             _ = shutdown.changed() => return Ok(()),
+            _ = tokio::time::sleep(IDLE_TIMEOUT) => bail!("nothing received for {} s", IDLE_TIMEOUT.as_secs()),
         };
         conn.bytes_in.fetch_add(rx.wire_bytes - before, Ordering::Relaxed);
         match msg {
