@@ -1,0 +1,5 @@
+target/
+.scratch/
+.godot-home/
+node_modules/
+*.log
