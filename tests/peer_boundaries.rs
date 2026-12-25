@@ -520,3 +520,174 @@ async fn a_device_reads_only_the_folders_shared_with_it() {
     }
     node.stop();
 }
+
+/// A directory link at `link` pointing to `target`: a junction on Windows (no administrator rights
+/// needed), a symbolic link elsewhere.
+fn dir_link(link: &std::path::Path, target: &std::path::Path) {
+    #[cfg(windows)]
+    {
+        let out = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(link)
+            .arg(target)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "mklink /J failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(target, link).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_link_inside_the_folder_does_not_lead_writes_outside() {
+    let _p = ports_lock();
+    let (dir, mut node) = start("link-escape");
+    // The person keeps a link inside the shared folder that points elsewhere on the disk. The scanner
+    // skips it; a paired device must not be able to write through it either.
+    let outside = dir.join("outside");
+    std::fs::create_dir_all(&outside).unwrap();
+    node.write("existing.txt", b"original\n");
+    dir_link(&node.path("link"), &outside);
+    block(|| node.add_folder("docs"));
+    let mallory = Fake::new("mallory");
+    mallory.pair(&node).await;
+    let content = b"planted through a link\n".to_vec();
+    let entry = mallory.entry("link/planted.txt", &content);
+    let (mut rx, mut tx, _) = mallory.connect(&node, vec![announce("docs")]).await;
+    until(&mut rx, 5, |m| matches!(m, Message::IndexRequest { .. }))
+        .await
+        .unwrap();
+    tx.send(
+        &Message::IndexUpdate {
+            folder: "docs".into(),
+            index_id: 1,
+            max_sequence: 1,
+            entries: vec![entry.clone()],
+        },
+        None,
+    )
+    .await
+    .unwrap();
+    // Answer every chunk request honestly: the content is valid, only the place is hostile.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(6);
+    let mut asked = 0;
+    while let Ok(Ok(m)) = tokio::time::timeout_at(deadline, rx.recv()).await {
+        match m {
+            Message::ChunkRequest { id, hash, .. } => {
+                asked += 1;
+                let msg = if hash == entry.chunks[0].hash {
+                    Message::ChunkData {
+                        id,
+                        data: content.clone(),
+                    }
+                } else {
+                    Message::ChunkMissing { id }
+                };
+                tx.send(&msg, None).await.unwrap();
+            }
+            Message::Ping => {
+                tx.send(&Message::Pong, None).await.unwrap();
+            }
+            _ => {}
+        }
+    }
+    assert!(
+        !outside.join("planted.txt").exists(),
+        "a paired device wrote outside the shared folder through a link ({asked} chunk requests)"
+    );
+    let st = block(|| node.state());
+    let error = st
+        .folders
+        .iter()
+        .find(|f| f.id == "docs")
+        .and_then(|f| f.error.clone())
+        .unwrap_or_default();
+    assert!(
+        error.contains("link"),
+        "the refusal is reported on the folder: {error:?}"
+    );
+    node.stop();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_folder_added_while_a_limited_link_is_busy_still_asks_for_the_index() {
+    let _p = ports_lock();
+    let (dir, mut node) = start("busy-add");
+    node.write("big.bin", &pseudo_random(2 * 1024 * 1024, 3));
+    block(|| node.add_folder("docs"));
+    let mallory = Fake::new("mallory");
+    mallory.pair(&node).await;
+    let mallory_id = mallory.device_id();
+    // A slow upload limit keeps the node's outgoing queue to mallory full while chunks wait.
+    block(|| node.set_limit(64 * 1024, Some(&mallory_id)));
+    // Mallory announces "docs" and "photos"; the node has only "docs" so far.
+    let (mut rx, mut tx, _) = mallory.connect(&node, vec![announce("docs"), announce("photos")]).await;
+    tx.send(
+        &Message::IndexRequest {
+            folder: "docs".into(),
+            since: 0,
+        },
+        None,
+    )
+    .await
+    .unwrap();
+    let chunks = match until(
+        &mut rx,
+        10,
+        |m| matches!(m, Message::IndexUpdate { entries, .. } if !entries.is_empty()),
+    )
+    .await
+    {
+        Some(Message::IndexUpdate { entries, .. }) => entries[0].chunks.clone(),
+        other => panic!("expected the docs index, got {other:?}"),
+    };
+    for i in 0..256u32 {
+        let c = chunks[i as usize % chunks.len()];
+        tx.send(
+            &Message::ChunkRequest {
+                id: i + 1,
+                folder: "docs".into(),
+                hash: c.hash,
+                len: c.len,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    }
+    let reader = tokio::spawn(async move {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(40);
+        loop {
+            match tokio::time::timeout_at(deadline, rx.recv()).await {
+                Ok(Ok(Message::IndexRequest { folder, .. })) if folder == "photos" => return true,
+                Ok(Ok(_)) => continue,
+                _ => return false,
+            }
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    // The node adds "photos" while its queue to mallory is full, then the limit is lifted.
+    let photos = dir.join("photos-data");
+    std::fs::create_dir_all(&photos).unwrap();
+    block(|| {
+        let _: serde_json::Value = node
+            .client()
+            .post(
+                "/api/folders",
+                &json!({ "path": photos.to_str().unwrap(), "id": "photos" }),
+            )
+            .unwrap();
+    });
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    block(|| node.set_limit(0, Some(&mallory_id)));
+    assert!(
+        reader.await.unwrap(),
+        "the node never asked mallory for the index of the folder it added"
+    );
+    drop(tx);
+    node.stop();
+}

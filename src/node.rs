@@ -109,6 +109,17 @@ impl PeerConn {
         *self.closed.borrow()
     }
 
+    /// Queues a message that must not be lost, without blocking the caller. `try_send` drops the
+    /// message when the queue is full, which it stays while a limited link carries chunks; a dropped
+    /// `IndexRequest` left a folder unsynced until the connection was replaced. If the connection
+    /// closes first the message is discarded with it.
+    pub fn send_later(&self, msg: Message) {
+        let out = self.out.clone();
+        tokio::spawn(async move {
+            let _ = out.send(msg).await;
+        });
+    }
+
     /// Asks the peer for a chunk and waits for the answer.
     pub async fn request_chunk(&self, folder: &str, hash: [u8; 32], len: u32) -> Result<Vec<u8>, ChunkError> {
         let id = self.next_req.fetch_add(1, Ordering::Relaxed);
@@ -505,7 +516,7 @@ pub fn add_folder(inner: &Arc<Inner>, path: &Path, folder_id: &str, peers: &[Dev
     // Tell connected peers about the new folder.
     let conns: Vec<_> = inner.conns.lock().expect("conns lock").values().cloned().collect();
     for c in conns {
-        let _ = c.out.try_send(inner.hello(&c.device_id));
+        c.send_later(inner.hello(&c.device_id));
         // The peer may have announced this folder before it existed here.
         let announced = c.announced.lock().expect("announced lock").clone();
         handle_hello(inner, &c, &announced);
@@ -1006,7 +1017,7 @@ fn handle_hello(inner: &Arc<Inner>, conn: &Arc<PeerConn>, folders: &[FolderAnnou
                 continue;
             }
         };
-        let _ = conn.out.try_send(Message::IndexRequest {
+        conn.send_later(Message::IndexRequest {
             folder: a.folder.clone(),
             since,
         });

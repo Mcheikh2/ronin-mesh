@@ -48,7 +48,9 @@ impl VersionVector {
     /// Records a change made by `id` at wall-clock time `now_secs`.
     pub fn increment(&mut self, id: ShortId, now_secs: u64) {
         let c = self.0.entry(id).or_insert(0);
-        *c = (*c + 1).max(now_secs);
+        // Saturating: a peer can send any counter, and `u64::MAX + 1` must neither panic (debug builds)
+        // nor wrap to a small number that every other device sees as older (release builds).
+        *c = c.saturating_add(1).max(now_secs);
     }
 
     /// The smallest vector that has seen both.
@@ -131,6 +133,10 @@ mod tests {
         assert_eq!(v.get(9), 1_000);
         v.increment(9, 10);
         assert_eq!(v.get(9), 1_001, "never goes backwards");
+        // A counter a peer pushed to the top stays there instead of overflowing.
+        let mut top = vv(&[(9, u64::MAX)]);
+        top.increment(9, 5);
+        assert_eq!(top.get(9), u64::MAX);
     }
 
     #[test]

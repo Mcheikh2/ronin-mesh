@@ -36,6 +36,8 @@ pub enum PathError {
     DeviceName(String),
     #[error("the transfer directory is reserved")]
     TempDir,
+    #[error("a symbolic link or junction is in the path; nothing is written through it")]
+    Link,
 }
 
 const DEVICE_NAMES: [&str; 4] = ["CON", "PRN", "AUX", "NUL"];
@@ -80,7 +82,9 @@ pub fn validate(rel: &str) -> Result<(), PathError> {
         if comp.is_empty() || comp == "." || comp == ".." || comp.len() > MAX_COMPONENT_BYTES {
             return Err(PathError::BadComponent);
         }
-        if comp.chars().any(|c| (c as u32) < 0x20 || c == '\u{7f}') {
+        // C0, DEL and the C1 range (U+0080-U+009F, where U+009B is an 8-bit CSI to some terminals):
+        // these names end up in `ronin-mesh history` and `status` output.
+        if comp.chars().any(char::is_control) {
             return Err(PathError::Control);
         }
         if let Some(c) = comp.chars().find(|c| matches!(c, '<' | '>' | '"' | '|' | '?' | '*')) {
@@ -107,6 +111,28 @@ pub fn to_local(root: &Path, rel: &str) -> Result<PathBuf, PathError> {
         out.push(comp);
     }
     Ok(out)
+}
+
+/// Refuses a relative path that passes through a symbolic link or a junction below `root`.
+///
+/// The scanner never indexes anything behind a link, but a person can have one inside a shared folder
+/// (for example `docs -> C:\Users\me`). Without this check a paired device could name `docs/new.txt`
+/// and the download would be written through the link, outside the shared folder. Components that do
+/// not exist yet are fine: they are created as ordinary directories. A link made by a local program
+/// between this check and the write is not caught.
+pub fn check_no_links(root: &Path, rel: &str) -> Result<(), PathError> {
+    validate(rel)?;
+    let mut at = root.to_path_buf();
+    for comp in rel.split('/') {
+        at.push(comp);
+        match std::fs::symlink_metadata(&at) {
+            // On Windows `is_symlink` is true for symbolic links and for junctions (mount points).
+            Ok(m) if m.file_type().is_symlink() => return Err(PathError::Link),
+            Ok(_) => {}
+            Err(_) => break,
+        }
+    }
+    Ok(())
 }
 
 /// The relative form of a file found by the scanner, or `None` when it cannot be synced (outside the
@@ -159,6 +185,8 @@ mod tests {
             ("a/", PathError::BadComponent),
             ("bell\u{7}", PathError::Control),
             ("new\nline", PathError::Control),
+            ("csi\u{9b}31m.txt", PathError::Control),
+            ("next\u{85}line", PathError::Control),
             ("what?", PathError::Reserved('?')),
             ("x/a*b", PathError::Reserved('*')),
             ("trailing.", PathError::TrailingDotOrSpace),

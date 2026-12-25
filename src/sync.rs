@@ -229,6 +229,14 @@ fn cleanup_stale_transfers(inner: &Inner, folder: &FolderRt, needs: &[Need]) {
     }
 }
 
+/// Where a relative path lives on disk, refused when the path is invalid or passes through a symbolic
+/// link or junction inside the folder (a write would land outside it). Used before anything is written,
+/// renamed or deleted. The error does not repeat the path: callers name it.
+fn local_path(folder: &FolderRt, rel: &str) -> Result<PathBuf, pathsafe::PathError> {
+    pathsafe::check_no_links(&folder.root, rel)?;
+    pathsafe::to_local(&folder.root, rel)
+}
+
 fn temp_path(folder: &FolderRt, hash: &[u8; 32]) -> PathBuf {
     folder.root.join(TEMP_DIR).join(format!("{}.part", hex(&hash[..16])))
 }
@@ -260,7 +268,8 @@ fn side(e: &FileEntry) -> Side {
 async fn process(inner: &Arc<Inner>, folder: &Arc<FolderRt>, need: Need) -> Result<bool> {
     let fid = folder.row.folder_id.clone();
     let path = need.remote.path.clone();
-    let full = pathsafe::to_local(&folder.root, &path).map_err(|e| anyhow!("{path}: {e}"))?;
+    // The pull loop puts the path in front of the error.
+    let full = local_path(folder, &path)?;
     let local = {
         let _g = folder.lock.lock().await;
         let local = inner.db.file(&fid, &path)?;
@@ -546,7 +555,7 @@ async fn resolve(inner: &Arc<Inner>, folder: &Arc<FolderRt>, full: &Path, local:
                 return Ok(false);
             }
             let copy_rel = free_copy_name(folder, &conflict::copy_name(&r.path, r.modified_ms, r.modified_by));
-            let copy_full = pathsafe::to_local(&folder.root, &copy_rel).map_err(|e| anyhow!("{copy_rel}: {e}"))?;
+            let copy_full = local_path(folder, &copy_rel).map_err(|e| anyhow!("{copy_rel}: {e}"))?;
             let copy_stat = finalize(&fetched.temp, &copy_full, r.modified_ms)?;
             let copy_entry = new_local_entry(inner, &fid, &copy_rel, r)?;
             let entry = FileEntry {
@@ -576,7 +585,7 @@ async fn resolve(inner: &Arc<Inner>, folder: &Arc<FolderRt>, full: &Path, local:
                 return Ok(false);
             }
             let copy_rel = free_copy_name(folder, &conflict::copy_name(&l.path, l.modified_ms, l.modified_by));
-            let copy_full = pathsafe::to_local(&folder.root, &copy_rel).map_err(|e| anyhow!("{copy_rel}: {e}"))?;
+            let copy_full = local_path(folder, &copy_rel).map_err(|e| anyhow!("{copy_rel}: {e}"))?;
             if let Some(parent) = copy_full.parent() {
                 fs::create_dir_all(parent)?;
             }
@@ -1044,8 +1053,8 @@ pub async fn resolve_choice(inner: &Arc<Inner>, id: i64, choice: Choice) -> Resu
     let folder = inner
         .folder(&c.folder)
         .ok_or_else(|| anyhow!("folder {} is not shared here", c.folder))?;
-    let p = pathsafe::to_local(&folder.root, &c.path).map_err(|e| anyhow!("{e}"))?;
-    let copy = pathsafe::to_local(&folder.root, &c.copy_path).map_err(|e| anyhow!("{e}"))?;
+    let p = local_path(&folder, &c.path).map_err(|e| anyhow!("{}: {e}", c.path))?;
+    let copy = local_path(&folder, &c.copy_path).map_err(|e| anyhow!("{}: {e}", c.copy_path))?;
     let _g = folder.lock.lock().await;
     let text = match choice {
         Choice::KeepCurrent => {
