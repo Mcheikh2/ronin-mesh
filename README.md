@@ -71,6 +71,11 @@ Requirements: Rust 1.91 or newer (the minimum its dependencies declare; built an
 and a C compiler for the bundled SQLite (MSVC Build Tools on Windows, `cc` on Linux and macOS). No other
 system library is needed.
 
+**Making the Windows zip:** `bash scripts/release.sh <output-dir>` builds from a clean checkout and
+writes the zip, `SHA256SUMS.txt` and `BUILD.txt` (commit, date, command, compiler).
+`bash scripts/check-release.sh <output-dir>` then starts the packaged binary: one device with its web UI
+and API, then `examples/three-devices.sh`.
+
 ## Run
 
 ```sh

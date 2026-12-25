@@ -32,3 +32,5 @@ First release. Alpha: tested on Windows 11 with every device on `127.0.0.1`.
   bandwidth, discovery, missing folder), a throughput and memory measurement, and a browser test of the
   web UI with keyboard, label and contrast checks.
 - `examples/three-devices.sh`: three devices paired and syncing from the command line.
+- `scripts/run-all-tests.sh` runs every test and writes `tests/last-run.txt`; `scripts/release.sh` and
+  `scripts/check-release.sh` make the Windows zip and start the packaged binary.

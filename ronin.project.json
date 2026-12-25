@@ -30,7 +30,7 @@
     "Product designer"
   ],
   "status": "alpha",
-  "status_note": "All nine required features are implemented and exercised by automated tests (80 Rust tests and a 24-check browser test, all passing in tests/last-run.txt), a CLI example runs three devices, and a Windows x64 release zip was built and started. Everything was tested on one Windows 11 machine with every device on 127.0.0.1: syncing between physical machines, LAN multicast discovery, Linux and macOS were never run, and nothing is security-audited.",
+  "status_note": "All nine required features are implemented and exercised by automated tests (80 Rust tests and a 24-check browser test, all passing in tests/last-run.txt; a fresh clone builds and passes cargo test --locked, tests/fresh-clone.txt), a CLI example runs three devices, and a Windows x64 release zip was built and started from builds/ronin-mesh/. Everything was tested on one Windows 11 machine with every device on 127.0.0.1: syncing between physical machines, LAN multicast discovery, Linux and macOS were never run, and nothing is security-audited.",
   "working": [
     "device pairing: 8-digit one-time code (SPAKE2 inside Noise, key confirmation bound to the handshake) and a six-digit short authentication string confirmed on both devices; from the CLI (pair invite / join / confirm <digits>), the API and the web UI dialog (tests/protocol.rs, tests/api_boundaries.rs, tests/e2e.rs, tests/ui/ui_e2e.mjs, examples/three-devices.sh)",
     "encrypted communication: Noise_XX_25519_ChaChaPoly_BLAKE2s with long-term device keys; tampered, replayed, reordered and dropped frames and altered handshakes are refused; oversized messages refused before allocation (tests/protocol.rs, 17 tests)",
@@ -46,7 +46,8 @@
     "hostile peers: unpaired devices get nothing; 20 hostile paths refused; a device reads only folders shared with it (tests/peer_boundaries.rs)",
     "a missing or unmounted folder is reported and never turned into deletions (tests/e2e.rs)",
     "web UI: transit map with one lane per folder and moving transfer markers, pairing dialog, conflict cards, history timeline, bandwidth charts with offline gaps, share and limit forms; keyboard order, visible focus, accessible names and text contrast checked (tests/ui/ui_e2e.mjs)",
-    "release zip built from the final commit and started from builds/ronin-mesh/ (builds/ronin-mesh/BUILD.txt)"
+    "fresh clone: cargo build --locked and cargo test --locked pass, 79 tests (tests/fresh-clone.txt)",
+    "release zip built by scripts/release.sh from a clean checkout and started from builds/ronin-mesh/ by scripts/check-release.sh: one device with its web UI and API, then the three-device example (results at the end of builds/ronin-mesh/BUILD.txt)"
   ],
   "missing": [],
   "untested": [
@@ -66,6 +67,7 @@
     "the device key and API token are plain files protected only by the home directory's permissions",
     "not security-audited; spake2 0.4.0 states it has never been independently audited",
     "conflict-copy names carry the time in UTC",
+    "on a busy machine a transfer can run well below its upload limit (66.7 % of it in one test run): the receiver pauses its requests while it writes acknowledgements",
     "Windows x64 is the only prebuilt release, and it is unsigned"
   ],
   "dependencies": [
@@ -79,7 +81,7 @@
   "build": {
     "ran": true,
     "ok": true,
-    "command": "cargo build --release",
+    "command": "bash scripts/release.sh ../../builds/ronin-mesh   (cargo build --release --locked, then the zip, SHA256SUMS.txt and BUILD.txt)",
     "artifact": "builds/ronin-mesh/ronin-mesh-0.1.0-windows-x64.zip",
     "date": "2026-12-25"
   },
