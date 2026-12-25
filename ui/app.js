@@ -296,7 +296,8 @@ function renderMap() {
             const anim = s("animateMotion", {
               dur: "2.4s",
               repeatCount: "indefinite",
-              begin: (m * 0.8).toFixed(1) + "s",
+              // Negative offsets: every marker is already under way, none waits at the origin.
+              begin: (-m * 0.8).toFixed(1) + "s",
               keyPoints: dir === "down" ? "1;0" : "0;1",
               keyTimes: "0;1",
               calcMode: "linear",
