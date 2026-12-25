@@ -1,0 +1,177 @@
+//! The path boundary. Paths travel between devices as relative, `/`-separated UTF-8 strings. Every path
+//! that comes from a peer passes `validate` before it is joined to a folder root, so a peer can never
+//! name a file outside the shared folder, inside the transfer directory, on another drive, in an NTFS
+//! alternate data stream, or under a Windows device name.
+
+use std::path::{Component, Path, PathBuf};
+
+/// Directory inside each shared folder that holds partial downloads. Never synced.
+pub const TEMP_DIR: &str = ".rmesh-tmp";
+/// Longest accepted relative path, in bytes.
+pub const MAX_PATH_BYTES: usize = 1024;
+/// Longest accepted path component, in bytes.
+pub const MAX_COMPONENT_BYTES: usize = 255;
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum PathError {
+    #[error("empty path")]
+    Empty,
+    #[error("path longer than {MAX_PATH_BYTES} bytes")]
+    TooLong,
+    #[error("absolute paths are refused")]
+    Absolute,
+    #[error("backslash in path")]
+    Backslash,
+    #[error("colon in path (drive letter or alternate data stream)")]
+    Colon,
+    #[error("empty, '.' or '..' component")]
+    BadComponent,
+    #[error("control character in path")]
+    Control,
+    #[error("character not allowed in file names: {0:?}")]
+    Reserved(char),
+    #[error("name ends with a dot or a space")]
+    TrailingDotOrSpace,
+    #[error("Windows device name: {0}")]
+    DeviceName(String),
+    #[error("the transfer directory is reserved")]
+    TempDir,
+}
+
+const DEVICE_NAMES: [&str; 4] = ["CON", "PRN", "AUX", "NUL"];
+
+fn is_device_name(component: &str) -> bool {
+    let base = component.split('.').next().unwrap_or("").trim_end().to_ascii_uppercase();
+    if DEVICE_NAMES.contains(&base.as_str()) {
+        return true;
+    }
+    let b = base.as_bytes();
+    // COM0-COM9 and LPT0-LPT9, plus the superscript digits Windows also treats as devices.
+    if base.len() >= 4 && (base.starts_with("COM") || base.starts_with("LPT")) {
+        let rest = &base[3..];
+        return (rest.len() == 1 && b[3].is_ascii_digit()) || matches!(rest, "¹" | "²" | "³");
+    }
+    false
+}
+
+/// Checks a relative path received from a peer (or produced by a scan).
+pub fn validate(rel: &str) -> Result<(), PathError> {
+    if rel.is_empty() {
+        return Err(PathError::Empty);
+    }
+    if rel.len() > MAX_PATH_BYTES {
+        return Err(PathError::TooLong);
+    }
+    if rel.starts_with('/') {
+        return Err(PathError::Absolute);
+    }
+    if rel.contains('\\') {
+        return Err(PathError::Backslash);
+    }
+    if rel.contains(':') {
+        return Err(PathError::Colon);
+    }
+    for (i, comp) in rel.split('/').enumerate() {
+        if comp.is_empty() || comp == "." || comp == ".." || comp.len() > MAX_COMPONENT_BYTES {
+            return Err(PathError::BadComponent);
+        }
+        if comp.chars().any(|c| (c as u32) < 0x20 || c == '\u{7f}') {
+            return Err(PathError::Control);
+        }
+        if let Some(c) = comp.chars().find(|c| matches!(c, '<' | '>' | '"' | '|' | '?' | '*')) {
+            return Err(PathError::Reserved(c));
+        }
+        if comp.ends_with('.') || comp.ends_with(' ') {
+            return Err(PathError::TrailingDotOrSpace);
+        }
+        if is_device_name(comp) {
+            return Err(PathError::DeviceName(comp.to_string()));
+        }
+        if i == 0 && comp.eq_ignore_ascii_case(TEMP_DIR) {
+            return Err(PathError::TempDir);
+        }
+    }
+    Ok(())
+}
+
+/// Joins a validated relative path below `root`.
+pub fn to_local(root: &Path, rel: &str) -> Result<PathBuf, PathError> {
+    validate(rel)?;
+    let mut out = root.to_path_buf();
+    for comp in rel.split('/') {
+        out.push(comp);
+    }
+    Ok(out)
+}
+
+/// The relative form of a file found by the scanner, or `None` when it cannot be synced (outside the
+/// root, not UTF-8, or not a valid name for other devices).
+pub fn from_local(root: &Path, full: &Path) -> Option<String> {
+    let rel = full.strip_prefix(root).ok()?;
+    let mut parts = Vec::new();
+    for comp in rel.components() {
+        match comp {
+            Component::Normal(s) => parts.push(s.to_str()?.to_string()),
+            _ => return None,
+        }
+    }
+    let joined = parts.join("/");
+    validate(&joined).ok()?;
+    Some(joined)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn accepts_ordinary_paths() {
+        for ok in ["a.txt", "docs/report 2026.pdf", "ünïcode/файл.md", "a/b/c/d.e.f", ".hidden", "COMPANY.txt", "com10"] {
+            assert_eq!(validate(ok), Ok(()), "{ok}");
+        }
+    }
+
+    #[test]
+    fn refuses_escapes_and_reserved_names() {
+        let cases: &[(&str, PathError)] = &[
+            ("", PathError::Empty),
+            ("/etc/passwd", PathError::Absolute),
+            ("..\\x", PathError::Backslash),
+            ("C:/Windows/x", PathError::Colon),
+            ("file.txt:stream", PathError::Colon),
+            ("a/../../b", PathError::BadComponent),
+            ("..", PathError::BadComponent),
+            ("./a", PathError::BadComponent),
+            ("a//b", PathError::BadComponent),
+            ("a/", PathError::BadComponent),
+            ("bell\u{7}", PathError::Control),
+            ("new\nline", PathError::Control),
+            ("what?", PathError::Reserved('?')),
+            ("x/a*b", PathError::Reserved('*')),
+            ("trailing.", PathError::TrailingDotOrSpace),
+            ("trailing ", PathError::TrailingDotOrSpace),
+            ("nul", PathError::DeviceName("nul".into())),
+            ("dir/CON.txt", PathError::DeviceName("CON.txt".into())),
+            ("LPT1", PathError::DeviceName("LPT1".into())),
+            ("com²", PathError::DeviceName("com²".into())),
+            (".rmesh-tmp/x.part", PathError::TempDir),
+            (".RMESH-TMP", PathError::TempDir),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(validate(input).as_ref(), Err(expected), "{input:?}");
+        }
+        assert_eq!(validate(&"a/".repeat(600)), Err(PathError::TooLong));
+        assert_eq!(validate(&"x".repeat(256)), Err(PathError::BadComponent));
+    }
+
+    #[test]
+    fn local_mapping_round_trips_and_stays_below_root() {
+        let root = Path::new("root");
+        let p = to_local(root, "a/b.txt").unwrap();
+        assert!(p.starts_with(root));
+        assert_eq!(from_local(root, &p).as_deref(), Some("a/b.txt"));
+        assert!(to_local(root, "../x").is_err());
+        assert_eq!(from_local(root, Path::new("elsewhere/x")), None);
+        assert_eq!(from_local(root, &root.join(TEMP_DIR).join("x.part")), None);
+    }
+}

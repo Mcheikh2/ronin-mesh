@@ -1,0 +1,51 @@
+[package]
+name = "ronin-mesh"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license = "Apache-2.0"
+description = "Peer-to-peer folder synchronisation: Noise-encrypted links, short-code pairing with a short authentication string, content-defined chunking, version vectors and resumable transfers."
+readme = "README.md"
+keywords = ["sync", "p2p", "noise", "file-sync"]
+categories = ["command-line-utilities", "network-programming"]
+publish = false
+
+[lib]
+name = "ronin_mesh"
+path = "src/lib.rs"
+
+[[bin]]
+name = "ronin-mesh"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio", "query"] }
+blake3 = "1.8"
+clap = { version = "4.6", features = ["derive"] }
+data-encoding = "2.11"
+fastcdc = "5"
+getrandom = "0.3"
+notify = "9"
+postcard = { version = "1", features = ["use-std"] }
+rusqlite = { version = "0.44", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+snow = "0.10"
+spake2 = "0.4"
+subtle = "2.6"
+thiserror = "2"
+time = { version = "0.3", features = ["formatting", "macros"] }
+tokio = { version = "1.55", features = ["rt-multi-thread", "macros", "net", "io-util", "time", "sync", "fs", "signal"] }
+toml = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+ureq = { version = "3", default-features = false, features = ["json"] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 4
+strip = "symbols"
+
+[profile.dev.package."*"]
+opt-level = 2
