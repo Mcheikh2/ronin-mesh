@@ -51,6 +51,7 @@ exe_sha="$(sha256sum target/release/ronin-mesh.exe | cut -d' ' -f1)"
   echo "Ronin Mesh $version, Windows x64 release"
   echo
   echo "commit:   $(git rev-parse HEAD) ($(git log -1 --format=%cd --date=iso-strict))"
+  echo "tag:      $(git describe --tags --exact-match 2> /dev/null || echo 'none')"
   echo "built:    $(date -u '+%Y-%m-%d %H:%M:%S') UTC, in $build_secs s"
   echo "command:  bash scripts/release.sh $1   (runs $build_cmd in the repository root, then packs the zip)"
   echo "rustc:    $(rustc --version)"
