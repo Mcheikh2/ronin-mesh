@@ -69,10 +69,17 @@ fn source(n: usize) -> PathBuf {
     }
     fs::create_dir_all(dir.join("large")).unwrap();
     for k in 0..LARGE_FILES {
-        fs::write(dir.join(large_path(k)), pseudo_random(LARGE_SIZE, 10_000_000 + k as u64)).unwrap();
+        fs::write(
+            dir.join(large_path(k)),
+            pseudo_random(LARGE_SIZE, 10_000_000 + k as u64),
+        )
+        .unwrap();
     }
     fs::write(&marker, format!("{n}")).unwrap();
-    println!("generated {n} small files and {LARGE_FILES} large ones in {:.1} s", t.elapsed().as_secs_f64());
+    println!(
+        "generated {n} small files and {LARGE_FILES} large ones in {:.1} s",
+        t.elapsed().as_secs_f64()
+    );
     dir
 }
 
@@ -168,7 +175,10 @@ fn run(n: usize, default_timeout_s: u64) {
             break;
         }
         let _: StateView = lat_index.time(|| ca.get("/api/state").unwrap());
-        assert!(t0.elapsed() < Duration::from_secs(1800), "indexing took over 30 minutes");
+        assert!(
+            t0.elapsed() < Duration::from_secs(1800),
+            "indexing took over 30 minutes"
+        );
         std::thread::sleep(Duration::from_millis(100));
     }
     let index_s = t0.elapsed().as_secs_f64();
@@ -231,10 +241,7 @@ fn run(n: usize, default_timeout_s: u64) {
             );
         }
         for k in 0..LARGE_FILES {
-            assert_eq!(
-                fs::metadata(b.path(&large_path(k))).unwrap().len(),
-                LARGE_SIZE as u64
-            );
+            assert_eq!(fs::metadata(b.path(&large_path(k))).unwrap().len(), LARGE_SIZE as u64);
         }
 
         // 3. Nothing changes: CPU used by both daemons in 30 idle seconds (after 10 s to settle).

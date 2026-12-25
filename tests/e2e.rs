@@ -672,3 +672,36 @@ fn measure_throughput_memory_and_startup() {
     a.stop();
     b.stop();
 }
+
+/// A rename that only changes letter case (`Plan.md` to `plan.md`). On Windows both names are one
+/// file: the receiver used to delete `Plan.md` first and fetch the whole content again for `plan.md`.
+/// Now it renames the file in place and nothing is sent.
+#[test]
+fn a_rename_that_only_changes_case_sends_no_content() {
+    let _p = ports_lock();
+    let (mut a, mut b) = two("case-rename");
+    let content = pseudo_random(300 * KIB as usize, 21);
+    a.write("Plan.md", &content);
+    a.add_folder("docs");
+    b.add_folder("docs");
+    wait_until("bravo has Plan.md", Duration::from_secs(30), || {
+        b.files() == vec!["Plan.md".to_string()] && b.read("Plan.md").as_deref() == Some(&content[..])
+    });
+    fs::rename(a.path("Plan.md"), a.path("plan.md")).unwrap();
+    wait_until("bravo has plan.md, spelt that way", Duration::from_secs(30), || {
+        b.files() == vec!["plan.md".to_string()]
+    });
+    assert_eq!(b.read("plan.md").as_deref(), Some(&content[..]));
+    let ev = b.event("remote-create", "plan.md").expect("history of the rename");
+    record(&format!(
+        "rename that only changes case: {} of {} bytes sent ({:?})",
+        ev.bytes_fetched.unwrap_or(0),
+        content.len(),
+        ev.detail
+    ));
+    assert_eq!(ev.bytes_fetched, Some(0), "the content was sent again");
+    assert!(a.conflicts(false).is_empty() && b.conflicts(false).is_empty());
+    assert_eq!(a.files(), vec!["plan.md".to_string()]);
+    a.stop();
+    b.stop();
+}

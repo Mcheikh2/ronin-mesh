@@ -11,13 +11,17 @@
 
 mod common;
 
-use std::{collections::HashMap, time::Duration};
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 use common::*;
 use ronin_mesh::{
     api::{Ack, InvitationView, PairingView},
     chunker::{self, ChunkRef},
-    ids::Identity,
+    ids::{Identity, short_tag},
     noise::{self, Receiver, Sender},
     pairing,
     proto::{FileEntry, FolderAnnounce, Message},
@@ -689,5 +693,221 @@ async fn a_folder_added_while_a_limited_link_is_busy_still_asks_for_the_index() 
         "the node never asked mallory for the index of the folder it added"
     );
     drop(tx);
+    node.stop();
+}
+
+/// True when the file system under `dir` treats names that differ only in letter case as one name
+/// (Windows and macOS by default).
+fn ignores_case(dir: &std::path::Path) -> bool {
+    let probe = dir.join("CaseProbe.tmp");
+    std::fs::write(&probe, b"x").unwrap();
+    let same = dir.join("caseprobe.tmp").exists();
+    std::fs::remove_file(probe).unwrap();
+    same
+}
+
+/// Answers the node's chunk requests from `contents` and collects the index entries it announces.
+fn serve(
+    mut rx: Rx,
+    mut tx: Tx,
+    contents: &[Vec<u8>],
+    seen: Arc<Mutex<Vec<FileEntry>>>,
+) -> tokio::task::JoinHandle<()> {
+    let mut pieces: HashMap<[u8; 32], Vec<u8>> = HashMap::new();
+    for c in contents {
+        let m = chunker::chunk_bytes(c);
+        for (ch, o) in m.chunks.iter().zip(chunker::offsets(&m.chunks)) {
+            pieces.insert(ch.hash, c[o as usize..o as usize + ch.len as usize].to_vec());
+        }
+    }
+    tokio::spawn(async move {
+        loop {
+            match rx.recv().await {
+                Ok(Message::ChunkRequest { id, hash, .. }) => {
+                    let msg = match pieces.get(&hash) {
+                        Some(d) => Message::ChunkData { id, data: d.clone() },
+                        None => Message::ChunkMissing { id },
+                    };
+                    if tx.send(&msg, None).await.is_err() {
+                        return;
+                    }
+                }
+                Ok(Message::IndexUpdate { entries, .. }) => seen.lock().unwrap().extend(entries),
+                Ok(Message::Ping) => {
+                    let _ = tx.send(&Message::Pong, None).await;
+                }
+                Ok(_) => {}
+                Err(_) => return,
+            }
+        }
+    })
+}
+
+/// A device on a case-sensitive file system (Linux, say) offers `A.txt` and `a.txt`, two files there.
+/// On Windows they are one name: the first arrives, the second used to never arrive while every pull
+/// round rescanned the whole folder, up to 50 times every 5 seconds. Now each clash is a conflict of
+/// kind `case` that waits for the person without rescanning, and the three choices work.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn names_that_differ_only_in_case_become_a_conflict_without_rescans() {
+    let _p = ports_lock();
+    let (_dir, mut node) = start("case-names");
+    node.write("existing.txt", b"here before\n");
+    block(|| node.add_folder("docs"));
+    let peer = Fake::new("linux-box");
+    peer.pair(&node).await;
+    let pairs = [("A.txt", "a.txt"), ("B.txt", "b.txt"), ("C.txt", "c.txt")];
+    let text = |name: &str| format!("{name} from the peer\n").into_bytes();
+    let mut entries = Vec::new();
+    let mut contents = Vec::new();
+    for (upper, lower) in pairs {
+        for name in [upper, lower] {
+            entries.push(peer.entry(name, &text(name)));
+            contents.push(text(name));
+        }
+    }
+    let (mut rx, mut tx, _) = peer.connect(&node, vec![announce("docs")]).await;
+    until(&mut rx, 5, |m| matches!(m, Message::IndexRequest { .. }))
+        .await
+        .unwrap();
+    tx.send(
+        &Message::IndexUpdate {
+            folder: "docs".into(),
+            index_id: 1,
+            max_sequence: 1,
+            entries,
+        },
+        None,
+    )
+    .await
+    .unwrap();
+    // The peer asks for the node's index too, to see what the node announces after each choice.
+    tx.send(
+        &Message::IndexRequest {
+            folder: "docs".into(),
+            since: 0,
+        },
+        None,
+    )
+    .await
+    .unwrap();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let server = serve(rx, tx, &contents, seen.clone());
+
+    if !ignores_case(&node.data) {
+        // Both names of each pair fit side by side here: everything arrives, nothing to decide.
+        block(|| {
+            wait_until("all six files arrive", Duration::from_secs(30), || {
+                node.files().len() == 7
+            });
+            assert!(node.conflicts(false).is_empty());
+        });
+        server.abort();
+        node.stop();
+        return;
+    }
+
+    let docs = |n: &Node| n.state().folders.into_iter().find(|f| f.id == "docs").unwrap();
+    block(|| {
+        wait_until("the first name of each pair arrives", Duration::from_secs(30), || {
+            node.files() == vec!["A.txt", "B.txt", "C.txt", "existing.txt"]
+        })
+    });
+    // Let the puller go through its rounds, then count scans over 12 seconds (two 5-second wake-ups).
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let before = block(|| docs(&node).scans);
+    tokio::time::sleep(Duration::from_secs(12)).await;
+    let scans = block(|| docs(&node).scans) - before;
+    record(&format!(
+        "case clash: {scans} scans of the folder in 12 s while three names that differ only in case wait"
+    ));
+    assert!(scans <= 2, "the folder was rescanned {scans} times in 12 s");
+
+    let conflicts = block(|| node.conflicts(false));
+    assert_eq!(conflicts.len(), 3, "{conflicts:?}");
+    for (upper, lower) in pairs {
+        let c = conflicts.iter().find(|c| c.copy_path == lower).unwrap();
+        assert_eq!(c.kind, "case");
+        assert_eq!(c.path, upper);
+        assert_eq!(c.copy_by, "linux-box");
+        assert!(c.current_exists);
+    }
+    let f = block(|| docs(&node));
+    assert_eq!(
+        f.need_files, 0,
+        "names waiting for a decision are not shown as being received"
+    );
+    assert_eq!(f.blocked_files, 3);
+    assert!(
+        f.blocked.iter().all(|b| b.reason.contains("letter case")),
+        "{:?}",
+        f.blocked
+    );
+    assert!(
+        block(|| node.history())
+            .iter()
+            .any(|e| e.kind == "case-conflict" && e.path.as_deref() == Some("a.txt"))
+    );
+
+    // Keep both for a.txt, take the peer's spelling for b.txt, keep the current file for c.txt.
+    let id = |p: &str| conflicts.iter().find(|c| c.copy_path == p).unwrap().id;
+    block(|| {
+        for (p, choice) in [
+            ("a.txt", "keep-both"),
+            ("b.txt", "keep-copy"),
+            ("c.txt", "keep-current"),
+        ] {
+            let _: Ack = node
+                .client()
+                .post(
+                    &format!("/api/conflicts/{}/resolve", id(p)),
+                    &json!({ "choice": choice }),
+                )
+                .unwrap();
+        }
+    });
+    let both = format!("a.case-conflict-{}.txt", short_tag(peer.id.short_id()));
+    let mut expected = vec!["A.txt", both.as_str(), "b.txt", "C.txt", "existing.txt"];
+    expected.sort();
+    block(|| {
+        wait_until("the three choices are carried out", Duration::from_secs(30), || {
+            node.files() == expected && node.conflicts(false).is_empty()
+        })
+    });
+    assert_eq!(node.read("A.txt"), Some(text("A.txt")));
+    assert_eq!(node.read(&both), Some(text("a.txt")));
+    assert_eq!(node.read("b.txt"), Some(text("b.txt")));
+    assert_eq!(node.read("C.txt"), Some(text("C.txt")));
+    let f = block(|| docs(&node));
+    assert_eq!((f.need_files, f.blocked_files), (0, 0));
+
+    // What the node tells the peer: a.txt, B.txt and c.txt are deleted, the kept copy is new.
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        let ok = {
+            let seen = seen.lock().unwrap();
+            let deleted = |p: &str| seen.iter().any(|e| e.path == p && e.deleted);
+            deleted("a.txt")
+                && deleted("B.txt")
+                && deleted("c.txt")
+                && seen.iter().any(|e| e.path == both && !e.deleted)
+                && !seen
+                    .iter()
+                    .any(|e| e.deleted && ["A.txt", "b.txt", "C.txt"].contains(&e.path.as_str()))
+        };
+        if ok {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the node did not announce the outcome: {:?}",
+            seen.lock()
+                .unwrap()
+                .iter()
+                .map(|e| (e.path.clone(), e.deleted))
+                .collect::<Vec<_>>()
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    server.abort();
     node.stop();
 }

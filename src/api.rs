@@ -83,6 +83,19 @@ pub struct FolderView {
     /// Scans of the folder finished since the device started.
     #[serde(default)]
     pub scans: u64,
+    /// Files a peer offers that are not being received: they wait for a decision (a name that differs
+    /// only in letter case) or cannot be written (a link in the way). Not part of `need_files`.
+    #[serde(default)]
+    pub blocked_files: u64,
+    /// Up to 20 of them, with the reason.
+    #[serde(default)]
+    pub blocked: Vec<BlockedView>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BlockedView {
+    pub path: String,
+    pub reason: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -336,6 +349,7 @@ pub fn state_view(inner: &Inner) -> StateView {
         .map(|f| {
             let (files, bytes) = inner.db.folder_totals(&f.row.folder_id).unwrap_or((0, 0));
             let (need_files, need_bytes) = *f.need.lock().expect("need lock");
+            let blocked = f.blocked.lock().expect("blocked lock").clone();
             FolderView {
                 id: f.row.folder_id.clone(),
                 path: f.row.path.clone(),
@@ -353,6 +367,15 @@ pub fn state_view(inner: &Inner) -> StateView {
                 need_bytes,
                 error: f.last_error.lock().expect("error lock").clone(),
                 scans: f.scans.load(std::sync::atomic::Ordering::Relaxed),
+                blocked_files: blocked.len() as u64,
+                blocked: blocked
+                    .iter()
+                    .take(20)
+                    .map(|(path, reason)| BlockedView {
+                        path: path.clone(),
+                        reason: reason.clone(),
+                    })
+                    .collect(),
             }
         })
         .collect();

@@ -135,6 +135,60 @@ pub fn check_no_links(root: &Path, rel: &str) -> Result<(), PathError> {
     Ok(())
 }
 
+/// Where a path received from a peer runs into a name on disk that the file system treats as the same
+/// but that is spelt differently: letters in another case on Windows and macOS (`A.txt` and `a.txt`),
+/// or an 8.3 short name standing for a long one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CaseClash {
+    /// Index of the first component that differs (0 is the first folder or the file at the top).
+    pub component: usize,
+    /// The path on disk up to and including that component, spelt as the file system stores it.
+    pub on_disk: String,
+}
+
+impl CaseClash {
+    /// True when the file name clashes, false when a folder above it does.
+    pub fn is_file(&self, rel: &str) -> bool {
+        self.component + 1 == rel.split('/').count()
+    }
+}
+
+/// Finds a [`CaseClash`] for `rel` below `root`: the deepest part of the path that exists is asked
+/// for its real name (`canonicalize`, which on Windows returns each component as stored), and every
+/// component is compared byte for byte with what the peer sent. `None` when the path does not exist
+/// at all or exists with exactly this spelling. On a case-sensitive file system it is always `None`.
+/// Call it after [`check_no_links`]: a link would show its target's names.
+pub fn case_clash(root: &Path, rel: &str) -> Option<CaseClash> {
+    let comps: Vec<&str> = rel.split('/').collect();
+    let mut prefix = root.to_path_buf();
+    let mut existing = 0;
+    for c in &comps {
+        prefix.push(c);
+        if std::fs::symlink_metadata(&prefix).is_err() {
+            prefix.pop();
+            break;
+        }
+        existing += 1;
+    }
+    if existing == 0 {
+        return None;
+    }
+    let real = std::fs::canonicalize(&prefix).ok()?;
+    let mut names: Vec<String> = Vec::with_capacity(existing);
+    for c in real.components().rev().take(existing) {
+        match c {
+            Component::Normal(s) => names.push(s.to_str()?.to_string()),
+            _ => return None,
+        }
+    }
+    names.reverse();
+    let at = comps.iter().zip(&names).position(|(want, got)| *want != got.as_str())?;
+    Some(CaseClash {
+        component: at,
+        on_disk: names[..=at].join("/"),
+    })
+}
+
 /// The relative form of a file found by the scanner, or `None` when it cannot be synced (outside the
 /// root, not UTF-8, or not a valid name for other devices).
 pub fn from_local(root: &Path, full: &Path) -> Option<String> {
@@ -203,6 +257,61 @@ mod tests {
         }
         assert_eq!(validate(&"a/".repeat(600)), Err(PathError::TooLong));
         assert_eq!(validate(&"x".repeat(256)), Err(PathError::BadComponent));
+    }
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join(".scratch")
+            .join("unit")
+            .join(format!("{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn names_that_differ_only_in_case_are_found() {
+        let root = scratch("case-clash");
+        std::fs::create_dir_all(root.join("Docs")).unwrap();
+        std::fs::write(root.join("Docs").join("Plan.md"), b"x").unwrap();
+        std::fs::write(root.join("A.txt"), b"x").unwrap();
+        // Exact spellings and paths that do not exist never clash.
+        for rel in [
+            "Docs/Plan.md",
+            "A.txt",
+            "Docs",
+            "new.txt",
+            "Docs/new.txt",
+            "Other/x.txt",
+        ] {
+            assert_eq!(case_clash(&root, rel), None, "{rel}");
+        }
+        let insensitive = root.join("a.txt").exists();
+        let expect = |rel: &str, component: usize, on_disk: &str| {
+            let got = case_clash(&root, rel);
+            if insensitive {
+                assert_eq!(
+                    got,
+                    Some(CaseClash {
+                        component,
+                        on_disk: on_disk.into()
+                    }),
+                    "{rel}"
+                );
+            } else {
+                assert_eq!(got, None, "{rel} on a case-sensitive file system");
+            }
+        };
+        expect("a.txt", 0, "A.txt");
+        expect("docs/Plan.md", 0, "Docs");
+        expect("docs/new.txt", 0, "Docs");
+        expect("Docs/plan.md", 1, "Docs/Plan.md");
+        assert!(
+            case_clash(&root, "a.txt").is_none_or(|c| c.is_file("a.txt")),
+            "a file-level clash"
+        );
+        assert!(case_clash(&root, "docs/new.txt").is_none_or(|c| !c.is_file("docs/new.txt")));
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]

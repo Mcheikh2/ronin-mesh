@@ -66,6 +66,9 @@ pub struct FolderRt {
     pub last_error: Mutex<Option<String>>,
     /// Scans finished since the device started (shown in the API; a test counts them).
     pub scans: AtomicU64,
+    /// Paths a peer offers that wait on something other than a transfer, with the reason: a name that
+    /// differs only in case from one here (a decision), or a link in the way. Not counted as needed.
+    pub blocked: Mutex<std::collections::BTreeMap<String, String>>,
 }
 
 /// One authenticated connection to a paired device.
@@ -456,6 +459,7 @@ pub fn start_folder(inner: &Arc<Inner>, row: FolderRow) -> Result<Arc<FolderRt>>
         need: Mutex::new((0, 0)),
         last_error: Mutex::new(None),
         scans: AtomicU64::new(0),
+        blocked: Mutex::new(Default::default()),
     });
     inner
         .folders

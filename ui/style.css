@@ -207,6 +207,7 @@ legend { font-weight: 600; font-size: 13px; padding: 0; margin-bottom: 6px; }
 .version .file { font-size: 13px; color: var(--ink-3); overflow-wrap: anywhere; }
 .choices { display: flex; gap: 10px; flex-wrap: wrap; }
 .resolution { font-size: 14px; color: var(--ink-2); }
+.conflict-note { font-size: 14px; color: var(--ink-2); max-width: 980px; margin: 0 0 12px; }
 
 /* ---- history timeline -------------------------------------------------------------------------- */
 

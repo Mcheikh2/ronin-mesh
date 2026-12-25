@@ -14,7 +14,14 @@ use crate::{
     vv::VersionVector,
 };
 
-const SCHEMA_VERSION: i64 = 1;
+/// Index format. 2 added `conflicts.kind` and `conflicts.choice` (names that differ only in case);
+/// an index in format 1 is upgraded in place when it is opened.
+const SCHEMA_VERSION: i64 = 2;
+
+const MIGRATE_1_TO_2: &str = "
+ALTER TABLE conflicts ADD COLUMN kind TEXT NOT NULL DEFAULT 'edit';
+ALTER TABLE conflicts ADD COLUMN choice TEXT;
+";
 
 const SCHEMA: &str = r#"
 CREATE TABLE peers (
@@ -125,6 +132,8 @@ CREATE TABLE conflicts (
   detected_ms   INTEGER NOT NULL,
   resolved_ms   INTEGER,
   resolution    TEXT,
+  kind          TEXT NOT NULL DEFAULT 'edit',
+  choice        TEXT,
   UNIQUE (folder_id, copy_path)
 );
 "#;
@@ -176,6 +185,17 @@ pub struct HistoryEvent {
     pub detail: Option<String>,
 }
 
+fn edit_kind() -> String {
+    "edit".into()
+}
+
+/// A conflict the person can resolve.
+///
+/// * kind `edit`: two devices changed `path` at the same time; one version keeps the name, the other
+///   is kept as the conflict copy `copy_path`.
+/// * kind `case`: a peer offers `copy_path`, a name this file system treats as the same as `path`
+///   (they differ only in letter case, in the file name or in a folder above it). Only one can exist
+///   here, so `copy_path` is not taken until the person chooses; nothing is rescanned meanwhile.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ConflictRow {
     pub id: i64,
@@ -192,9 +212,15 @@ pub struct ConflictRow {
     /// Filled by `sync::conflict_list`: whether a file is at the original name now.
     #[serde(default)]
     pub current_exists: bool,
-    /// Filled by `sync::conflict_list`: whether the conflict copy is still on disk.
+    /// Filled by `sync::conflict_list`: whether the conflict copy is still on disk (for `case`:
+    /// whether a peer still offers it).
     #[serde(default)]
     pub copy_exists: bool,
+    #[serde(default = "edit_kind")]
+    pub kind: String,
+    /// A choice made for a `case` conflict that waits for the other name's content to arrive.
+    #[serde(default)]
+    pub choice: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -303,11 +329,12 @@ fn conflict_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ConflictRow> {
         resolution: r.get(10)?,
         current_exists: true,
         copy_exists: true,
+        kind: r.get(11)?,
+        choice: r.get(12)?,
     })
 }
 
-const CONFLICT_COLS: &str =
-    "id, folder_id, path, copy_path, kept_by, kept_ms, copy_by, copy_ms, detected_ms, resolved_ms, resolution";
+const CONFLICT_COLS: &str = "id, folder_id, path, copy_path, kept_by, kept_ms, copy_by, copy_ms, detected_ms, resolved_ms, resolution, kind, choice";
 
 impl Db {
     pub fn open(path: &Path) -> Result<Db> {
@@ -328,6 +355,12 @@ impl Db {
                 conn.execute_batch(&format!(
                     "BEGIN; {SCHEMA} PRAGMA user_version = {SCHEMA_VERSION}; COMMIT;"
                 ))?;
+            }
+            1 => {
+                conn.execute_batch(&format!(
+                    "BEGIN; {MIGRATE_1_TO_2} PRAGMA user_version = {SCHEMA_VERSION}; COMMIT;"
+                ))
+                .with_context(|| format!("upgrading the index {} to format {SCHEMA_VERSION}", path.display()))?;
             }
             SCHEMA_VERSION => {}
             v => anyhow::bail!(
@@ -732,6 +765,31 @@ impl Db {
         })
     }
 
+    /// The open conflict of a folder for `copy_path`, if any.
+    pub fn open_conflict(&self, folder: &str, copy_path: &str) -> Result<Option<ConflictRow>> {
+        self.read(|c| {
+            c.query_row(
+                &format!(
+                    "SELECT {CONFLICT_COLS} FROM conflicts WHERE folder_id = ?1 AND copy_path = ?2 AND resolved_ms IS NULL"
+                ),
+                params![folder, copy_path],
+                conflict_from_row,
+            )
+            .optional()
+        })
+    }
+
+    /// Versions every peer announced for one path.
+    pub fn remote_versions(&self, folder: &str, path: &str) -> Result<Vec<VersionVector>> {
+        self.read(|c| {
+            let mut st = c.prepare_cached("SELECT version FROM remote_files WHERE folder_id = ?1 AND path = ?2")?;
+            let blobs: Vec<Vec<u8>> = st
+                .query_map(params![folder, path], |r| r.get(0))?
+                .collect::<rusqlite::Result<_>>()?;
+            Ok(blobs.iter().filter_map(|b| VersionVector::from_bytes(b)).collect())
+        })
+    }
+
     pub fn conflict(&self, id: i64) -> Result<Option<ConflictRow>> {
         self.read(|c| {
             c.query_row(
@@ -855,9 +913,11 @@ pub fn finish_transfer(tx: &Transaction<'_>, folder: &str, target: &[u8; 32]) ->
     Ok(())
 }
 
+/// Records a conflict, or reopens a resolved one of the same copy. False when it is already open.
 #[allow(clippy::too_many_arguments)]
 pub fn insert_conflict(
     tx: &Transaction<'_>,
+    kind: &str,
     folder: &str,
     path: &str,
     copy_path: &str,
@@ -868,16 +928,32 @@ pub fn insert_conflict(
     now: i64,
 ) -> rusqlite::Result<bool> {
     let n = tx.execute(
-        "INSERT INTO conflicts (folder_id, path, copy_path, kept_by, kept_ms, copy_by, copy_ms, detected_ms)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+        "INSERT INTO conflicts (folder_id, path, copy_path, kept_by, kept_ms, copy_by, copy_ms, detected_ms, kind)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
          ON CONFLICT (folder_id, copy_path) DO UPDATE SET
            path = excluded.path, kept_by = excluded.kept_by, kept_ms = excluded.kept_ms,
            copy_by = excluded.copy_by, copy_ms = excluded.copy_ms, detected_ms = excluded.detected_ms,
-           resolved_ms = NULL, resolution = NULL
+           kind = excluded.kind, choice = NULL, resolved_ms = NULL, resolution = NULL
          WHERE conflicts.resolved_ms IS NOT NULL",
-        params![folder, path, copy_path, kept_by, kept_ms, copy_by, copy_ms, now],
+        params![folder, path, copy_path, kept_by, kept_ms, copy_by, copy_ms, now, kind],
     )?;
     Ok(n > 0)
+}
+
+/// Marks one conflict resolved; false when it was not open.
+pub fn resolve_conflict(tx: &Transaction<'_>, id: i64, resolution: &str, now: i64) -> rusqlite::Result<bool> {
+    Ok(tx.execute(
+        "UPDATE conflicts SET resolved_ms = ?2, resolution = ?3 WHERE id = ?1 AND resolved_ms IS NULL",
+        params![id, now, resolution],
+    )? > 0)
+}
+
+/// Remembers a choice for an open conflict that is carried out by the puller.
+pub fn set_conflict_choice(tx: &Transaction<'_>, id: i64, choice: &str) -> rusqlite::Result<bool> {
+    Ok(tx.execute(
+        "UPDATE conflicts SET choice = ?2 WHERE id = ?1 AND resolved_ms IS NULL",
+        params![id, choice],
+    )? > 0)
 }
 
 /// Marks open conflicts resolved. With `copy_path`, only the conflict of that copy.
@@ -980,6 +1056,45 @@ mod tests {
         let c = Connection::open(&other).unwrap();
         let n: i64 = c.query_row("SELECT count(*) FROM t", [], |r| r.get(0)).unwrap();
         assert_eq!(n, 1, "left untouched");
+    }
+
+    #[test]
+    fn an_index_in_the_first_format_is_upgraded_in_place() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join(".scratch")
+            .join("unit")
+            .join(format!("upgrade-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("mesh.db");
+        // Format 1, as 0.1.x wrote it: the same tables without the two new conflict columns.
+        let v1 = SCHEMA
+            .replace("  kind          TEXT NOT NULL DEFAULT 'edit',\n", "")
+            .replace("  choice        TEXT,\n", "");
+        assert!(!v1.contains("choice"), "the test builds the old schema");
+        let c = Connection::open(&path).unwrap();
+        c.execute_batch(&format!("BEGIN; {v1} PRAGMA user_version = 1; COMMIT;"))
+            .unwrap();
+        c.execute(
+            "INSERT INTO conflicts (folder_id, path, copy_path, kept_by, kept_ms, copy_by, copy_ms, detected_ms)
+             VALUES ('f', 'a.txt', 'a.sync-conflict-x.txt', 'alpha', 1, 'bravo', 2, 3)",
+            [],
+        )
+        .unwrap();
+        drop(c);
+        let db = Db::open(&path).unwrap();
+        let rows = db.conflicts(true).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].kind, "edit", "earlier conflicts are edit conflicts");
+        assert_eq!(rows[0].choice, None);
+        let version: i64 = db
+            .read(|c| c.pragma_query_value(None, "user_version", |r| r.get(0)))
+            .unwrap();
+        assert_eq!(version, SCHEMA_VERSION);
+        drop(db);
+        // Opening again changes nothing.
+        assert_eq!(Db::open(&path).unwrap().conflicts(true).unwrap().len(), 1);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

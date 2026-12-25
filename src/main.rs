@@ -275,6 +275,10 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 println!("No {}conflicts.", if all { "" } else { "open " });
             } else {
                 for k in list {
+                    if k.kind == "case" {
+                        print_name_conflict(&k);
+                        continue;
+                    }
                     println!("#{}  {}  {}", k.id, k.folder, k.path);
                     println!(
                         "     kept:  {} (edited on {} at {} UTC)",
@@ -399,6 +403,48 @@ fn rate(bps: f64) -> String {
     format!("{}/s", format_bytes(bps.max(0.0) as u64))
 }
 
+/// A conflict of kind `case`: a peer's name that this file system cannot hold next to one here.
+fn print_name_conflict(k: &ConflictRow) {
+    println!(
+        "#{}  {}  {}  (names that differ only in letter case)",
+        k.id, k.folder, k.copy_path
+    );
+    println!(
+        "     here:   {} (edited on {} at {} UTC)",
+        k.path,
+        k.kept_by,
+        format_utc(k.kept_ms)
+    );
+    println!(
+        "     theirs: {} (edited on {} at {} UTC), not on this device",
+        k.copy_path,
+        k.copy_by,
+        format_utc(k.copy_ms)
+    );
+    match (&k.resolution, &k.choice) {
+        (Some(r), _) => println!("     resolved: {r}"),
+        (None, Some(c)) => println!("     chosen: {c}; carried out when {} has arrived", k.copy_path),
+        (None, None) => {
+            println!(
+                "     resolve with: ronin-mesh resolve {} keep-current|keep-copy|keep-both",
+                k.id
+            );
+            println!(
+                "       keep-current  keep {}; {} is deleted on the other devices",
+                k.path, k.copy_path
+            );
+            println!(
+                "       keep-copy     {} replaces {} on every device",
+                k.copy_path, k.path
+            );
+            println!(
+                "       keep-both     {} is kept here under a name that does not clash",
+                k.copy_path
+            );
+        }
+    }
+}
+
 fn print_status(s: &StateView) {
     let d = &s.device;
     println!("Ronin Mesh {} | {} | {}", d.version, d.name, d.grouped_id);
@@ -431,11 +477,14 @@ fn print_status(s: &StateView) {
         println!("  none shared yet (ronin-mesh add-folder <path> --id <name>)");
     }
     for f in &s.folders {
-        let state = if f.need_files > 0 {
+        let mut state = if f.need_files > 0 {
             format!("needs {} file(s), {}", f.need_files, format_bytes(f.need_bytes))
         } else {
             "in sync".into()
         };
+        if f.blocked_files > 0 {
+            state.push_str(&format!("; {} file(s) waiting", f.blocked_files));
+        }
         println!(
             "  {:<12} {} files, {:<10} {}  {}",
             f.id,
@@ -444,6 +493,9 @@ fn print_status(s: &StateView) {
             state,
             f.path
         );
+        for b in &f.blocked {
+            println!("               waiting: {}: {}", b.path, b.reason);
+        }
         if let Some(e) = &f.error {
             println!("               last problem: {e}");
         }

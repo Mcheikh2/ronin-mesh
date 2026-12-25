@@ -49,8 +49,42 @@ pub fn decide(local: &Side, remote: &Side) -> Outcome {
     }
 }
 
+/// Room left in a copy's file name for the `-N` a second copy of the same name gets.
+const COUNTER_ROOM: usize = 6;
+
+/// `dir/stem<mark>ext` for a copy of `rel_path`, with the stem shortened (on a character boundary)
+/// when the name would be longer than one path component or the whole path may be. Every device
+/// shortens the same way, so they still agree on the name. Without this, a copy of a file whose name
+/// was already near the 255-byte limit could not be created and its conflict was retried forever.
+fn derived_name(rel_path: &str, mark: &str) -> String {
+    use crate::pathsafe::{MAX_COMPONENT_BYTES, MAX_PATH_BYTES};
+    let (dir, file) = match rel_path.rfind('/') {
+        Some(i) => (&rel_path[..=i], &rel_path[i + 1..]),
+        None => ("", rel_path),
+    };
+    let (mut stem, mut ext) = match file.rfind('.') {
+        Some(i) if i > 0 => (&file[..i], &file[i..]),
+        _ => (file, ""),
+    };
+    let component_room = MAX_COMPONENT_BYTES - COUNTER_ROOM;
+    let path_room = MAX_PATH_BYTES
+        .saturating_sub(dir.len() + COUNTER_ROOM)
+        .min(component_room);
+    if mark.len() + ext.len() >= path_room {
+        // An extension too long to keep: it becomes part of the stem and is shortened with it.
+        stem = file;
+        ext = "";
+    }
+    let mut keep = path_room.saturating_sub(mark.len() + ext.len()).min(stem.len());
+    while keep > 0 && !stem.is_char_boundary(keep) {
+        keep -= 1;
+    }
+    let stem = if keep == 0 { "_" } else { &stem[..keep] };
+    format!("{dir}{stem}{mark}{ext}")
+}
+
 /// `dir/name.sync-conflict-YYYYMMDD-HHMMSS-DEVICE.ext`, using the time and device of the version that
-/// lost (UTC), so every device derives the same name.
+/// lost (UTC), so every device derives the same name. A long name is shortened to fit.
 pub fn copy_name(rel_path: &str, modified_ms: i64, device: ShortId) -> String {
     use time::{OffsetDateTime, macros::format_description};
     let fmt = format_description!("[year][month][day]-[hour][minute][second]");
@@ -58,15 +92,14 @@ pub fn copy_name(rel_path: &str, modified_ms: i64, device: ShortId) -> String {
         .ok()
         .and_then(|t| t.format(&fmt).ok())
         .unwrap_or_else(|| "00000000-000000".into());
-    let (dir, file) = match rel_path.rfind('/') {
-        Some(i) => (&rel_path[..=i], &rel_path[i + 1..]),
-        None => ("", rel_path),
-    };
-    let (stem, ext) = match file.rfind('.') {
-        Some(i) if i > 0 => (&file[..i], &file[i..]),
-        _ => (file, ""),
-    };
-    format!("{dir}{stem}.sync-conflict-{stamp}-{}{ext}", short_tag(device))
+    derived_name(rel_path, &format!(".sync-conflict-{stamp}-{}", short_tag(device)))
+}
+
+/// `dir/name.case-conflict-DEVICE.ext`: where a file whose name clashed in letter case with one on
+/// this device is kept when the person keeps both. Not a conflict copy (`is_copy` is false): it is an
+/// ordinary file from then on.
+pub fn case_copy_name(rel_path: &str, device: ShortId) -> String {
+    derived_name(rel_path, &format!(".case-conflict-{}", short_tag(device)))
 }
 
 /// True for names made by `copy_name`.
@@ -192,5 +225,43 @@ mod tests {
         assert!(is_copy(&copy_name("x/y.txt", ms, 1)));
         assert!(!is_copy("x/y.txt"));
         assert!(crate::pathsafe::validate(&copy_name("a/b.txt", ms, u64::MAX)).is_ok());
+    }
+
+    #[test]
+    fn copies_of_long_names_still_fit() {
+        use crate::pathsafe::{MAX_COMPONENT_BYTES, MAX_PATH_BYTES, validate};
+        let ms = 1_767_225_600_000;
+        // A 255-byte name (the limit), with and without an extension, plain and multi-byte.
+        let long_txt = format!("{}.txt", "n".repeat(251));
+        let long_plain = "p".repeat(255);
+        let long_utf8 = format!("{}.md", "é".repeat(126));
+        let long_ext = format!("a.{}", "e".repeat(253));
+        let deep = format!("{}/{}", vec!["d".repeat(200); 4].join("/"), "f".repeat(150));
+        for original in [&long_txt, &long_plain, &long_utf8, &long_ext, &deep] {
+            assert!(validate(original).is_ok(), "the test name itself is valid");
+            for copy in [copy_name(original, ms, 77), case_copy_name(original, 77)] {
+                assert!(validate(&copy).is_ok(), "{} bytes: {copy}", copy.len());
+                let file = copy.rsplit('/').next().unwrap();
+                assert!(file.len() + COUNTER_ROOM <= MAX_COMPONENT_BYTES, "room for -N: {copy}");
+                assert!(copy.len() + COUNTER_ROOM <= MAX_PATH_BYTES);
+                assert_eq!(
+                    copy.rsplit_once('/').map(|x| x.0),
+                    original.rsplit_once('/').map(|x| x.0),
+                    "same folder"
+                );
+            }
+        }
+        // Short names are unchanged by the shortening.
+        assert_eq!(
+            copy_name("notes.txt", ms, 77),
+            format!("notes.sync-conflict-20260101-000000-{}.txt", short_tag(77))
+        );
+        assert_eq!(
+            case_copy_name("d/A.txt", 77),
+            format!("d/A.case-conflict-{}.txt", short_tag(77))
+        );
+        assert!(!is_copy(&case_copy_name("d/A.txt", 77)));
+        // The extension survives when it fits.
+        assert!(copy_name(&long_txt, ms, 77).ends_with(".txt"));
     }
 }

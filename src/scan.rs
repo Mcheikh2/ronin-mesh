@@ -43,6 +43,8 @@ pub struct Change {
 pub struct ScanOutcome {
     pub changes: Vec<Change>,
     pub unchanged: usize,
+    /// Unchanged files whose size or time on disk changed (their record was updated, not their version).
+    pub touched: usize,
     /// Files that could not be indexed this time, with the reason (unsupported name, busy, unreadable).
     pub skipped: Vec<(String, String)>,
 }
@@ -226,6 +228,7 @@ pub fn scan(db: &Db, folder: &FolderRow, me: ShortId, me_name: &str, me_id: &str
         updates.push((entry, None, ChangeKind::Deleted));
     }
 
+    outcome.touched = touches.len();
     if updates.is_empty() && touches.is_empty() {
         return Ok(outcome);
     }

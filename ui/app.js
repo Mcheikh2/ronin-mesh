@@ -393,6 +393,13 @@ function renderDevices() {
 
 // ---- folders and transfers ---------------------------------------------------------------------
 
+function folderState(f) {
+  const parts = [];
+  if (f.need_files) parts.push("Receiving " + plural(f.need_files, "file", "files") + ", " + fmtBytes(f.need_bytes));
+  if (f.blocked_files) parts.push(plural(f.blocked_files, "file", "files") + " waiting");
+  return parts.length ? parts.join(" · ") : "In sync";
+}
+
 function renderFolders() {
   const list = $("folder-list");
   renderIfChanged(list, JSON.stringify(state.folders), () => {
@@ -409,7 +416,9 @@ function renderFolders() {
         h("span", { class: "folder-id" }, f.id),
         h("span", { class: "folder-stats" }, plural(f.files, "file", "files") + " · " + fmtBytes(f.bytes)),
         h("span", { class: "folder-path", title: f.path }, shortPath(f.path) + " · " + who),
-        h("span", { class: "folder-state" }, f.need_files ? "Receiving " + plural(f.need_files, "file", "files") + ", " + fmtBytes(f.need_bytes) : "In sync"),
+        h("span", { class: "folder-state" }, folderState(f)),
+        ...(f.blocked || []).slice(0, 3).map((b) =>
+          h("span", { class: "folder-problem" }, h("strong", {}, "Waiting: "), b.path + ": " + b.reason)),
         f.error ? h("span", { class: "folder-problem" }, h("strong", {}, "Problem: "), f.error) : null);
     });
   });
@@ -457,6 +466,47 @@ async function resolve(id, choice, btn) {
   }
 }
 
+function choiceButton(c, choice, label, primary) {
+  const b = h("button", { type: "button", class: primary ? "primary" : null, "data-key": "c" + c.id + choice }, label);
+  b.addEventListener("click", () => resolve(c.id, choice, b));
+  return b;
+}
+
+const parentOf = (p) => (p.includes("/") ? p.slice(0, p.lastIndexOf("/")) : "");
+
+// A peer offers a name this computer cannot hold next to one it has: they differ only in letter case.
+function nameConflict(c) {
+  const fileLevel = parentOf(c.path) === parentOf(c.copy_path);
+  const here = h("div", { class: "version" },
+    h("h4", {}, "On this device"),
+    c.current_exists
+      ? h("div", {}, h("span", { class: "who" }, c.kept_by), " changed it " + fmtWhen(c.kept_ms))
+      : h("div", {}, "No file has this name now."),
+    h("div", { class: "file" }, c.path));
+  const theirs = h("div", { class: "version copy" },
+    h("h4", {}, "Not received"),
+    h("div", {}, h("span", { class: "who" }, c.copy_by), " changed it " + fmtWhen(c.copy_ms)),
+    h("div", { class: "file" }, c.copy_path));
+  const explain = h("p", { class: "conflict-note" },
+    "This computer treats " + c.copy_path + " and " + c.path + " as the same name, so only one of them can be here. " +
+    (fileLevel ? "" : "The difference is in a folder name: " + c.copy_path + " can only move into the folder as spelt here. "));
+  const choices = c.choice
+    ? h("p", { class: "conflict-note" }, h("strong", {}, "Chosen: "),
+      (c.choice === "keep-both" ? "keep both" : "use " + c.copy_path) + ". Carried out when " + c.copy_path + " has arrived from " + c.copy_by + ".")
+    : h("div", { class: "choices", role: "group", "aria-label": "Choose for " + c.copy_path },
+      choiceButton(c, "keep-current", "Keep " + c.path + " (" + c.copy_path + " is deleted elsewhere)", true),
+      fileLevel ? choiceButton(c, "keep-copy", "Use " + c.copy_path + " instead", false) : null,
+      choiceButton(c, "keep-both", fileLevel ? "Keep both (" + c.copy_path + " gets another name)" : "Move it into " + parentOf(c.path), false));
+  return h("article", { class: "conflict", "aria-label": "Name clash on " + c.copy_path },
+    h("div", { class: "conflict-head" },
+      h("span", { class: "signal" }, "Name clash"),
+      h("span", { class: "conflict-path" }, c.copy_path),
+      h("span", { class: "conflict-folder" }, "folder " + c.folder + " · found " + fmtWhen(c.detected_ms))),
+    h("div", { class: "versions" }, here, theirs),
+    explain,
+    choices);
+}
+
 function renderConflicts() {
   const open = conflicts.filter((c) => !c.resolved_ms);
   const done = conflicts.filter((c) => c.resolved_ms).slice(0, 4);
@@ -464,6 +514,10 @@ function renderConflicts() {
     const items = [];
     if (!open.length) items.push(h("p", { class: "empty" }, "No open conflicts."));
     for (const c of open) {
+      if (c.kind === "case") {
+        items.push(nameConflict(c));
+        continue;
+      }
       const current = h("div", { class: "version" },
         h("h4", {}, "Current version, keeps the name"),
         c.current_exists
@@ -513,6 +567,7 @@ const KINDS = {
   "local-modify": ["Edited", ""],
   "local-delete": ["Deleted", ""],
   "conflict": ["Conflict", "signal"],
+  "case-conflict": ["Name clash", "signal"],
   "conflict-resolved": ["Resolved", ""],
   "transfer-resumed": ["Resumed", ""],
   "paired": ["Paired", "filled"],
