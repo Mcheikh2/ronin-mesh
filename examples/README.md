@@ -16,8 +16,8 @@ discovery and pair by device id, shares a `notes` folder on each, then:
 
 1. writes `plan.md` and a 4 MiB file on alpha and waits until charlie has identical copies (they travel
    through bravo: alpha and charlie are never paired);
-2. overwrites 16 bytes in the middle of the 4 MiB file and shows charlie's history line, where only one
-   chunk was transferred and the rest reused;
+2. overwrites 16 bytes in the middle of the 4 MiB file and shows charlie's history line: only the
+   changed chunks are transferred (tens of KiB; chunks are 4 to 64 KiB) and the rest of the file reused;
 3. appends a line to `plan.md` on charlie and waits until alpha has it;
 4. prints the status of each device and bravo's history.
 

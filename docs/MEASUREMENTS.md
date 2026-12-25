@@ -20,7 +20,7 @@ tests (pseudo-random bytes).
 | What | Result | How |
 |---|---|---|
 | Insert 100 bytes into the middle of a 4 MiB file | **35,837 bytes transferred, 4,158,567 bytes reused** (0.85 % of the file sent); the same in every run | `two_devices_create_modify_rename_delete`: bytes counted by the receiver's history line for the change |
-| Overwrite 16 bytes in the middle of a 4 MiB file | **19.9 KiB transferred, 4.0 MiB reused** | `examples/three-devices.sh` (release build), history line on charlie and bravo; captured in `docs/screenshots/07-three-devices-cli.png` |
+| Overwrite 16 bytes in the middle of a 4 MiB file | **15.2 KiB transferred, 4.0 MiB reused**; 19.9 KiB in the previous capture (commit `297d0e8`). The file is random bytes in every run, so the size of the changed chunks differs | `examples/three-devices.sh` (release build), the history lines of charlie and bravo, captured in `docs/screenshots/07-three-devices-cli.png`; the release check at the end of `builds/ronin-mesh/BUILD.txt` runs the same script and prints its own figure |
 | Rename a file | **0 bytes of content transferred** | `two_devices_create_modify_rename_delete`: the new name is built from chunks already on the receiver |
 
 ## Resumption (debug build)

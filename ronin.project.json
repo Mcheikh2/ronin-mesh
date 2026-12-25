@@ -133,7 +133,7 @@
     },
     {
       "file": "docs/screenshots/07-three-devices-cli.png",
-      "caption": "Three devices from the command line: pairing by code and by discovered id, files relayed through bravo, a 16-byte edit costing one chunk, status and history",
+      "caption": "Three devices from the command line: pairing by code and by discovered id, files relayed through bravo, a 16-byte edit transferring only the changed chunks, status and history",
       "kind": "terminal",
       "command": "node \"$RONIN_ROOT/tools/termshot.mjs\" --out docs/screenshots/07-three-devices-cli.png --cwd . --title \"ronin-mesh: three devices from the command line\" --width 1180 --max-lines 80 -- bash examples/three-devices.sh"
     }

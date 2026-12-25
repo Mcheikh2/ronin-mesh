@@ -96,7 +96,7 @@ wait_for 60 "the files on charlie" cmp -s "$DEMO/alpha/notes/scan.raw" "$DEMO/ch
 wait_for 60 "plan.md on charlie" cmp -s "$DEMO/alpha/notes/plan.md" "$DEMO/charlie/notes/plan.md"
 echo "charlie has plan.md and scan.raw ($(wc -c < "$DEMO/charlie/notes/scan.raw") bytes), identical to alpha's"
 
-say "alpha overwrites 16 bytes in the middle of scan.raw; only that chunk travels"
+say "alpha overwrites 16 bytes in the middle of scan.raw; only the changed chunks travel"
 printf 'sixteen bytes!!!' | dd of="$DEMO/alpha/notes/scan.raw" bs=1 seek=2000000 conv=notrunc 2>/dev/null
 dev alpha rescan >/dev/null
 wait_for 60 "the edit on charlie" cmp -s "$DEMO/alpha/notes/scan.raw" "$DEMO/charlie/notes/scan.raw"
