@@ -80,9 +80,12 @@ pub struct FolderView {
     pub need_files: u64,
     pub need_bytes: u64,
     pub error: Option<String>,
-    /// Scans of the folder finished since the device started.
+    /// Whole-folder scans finished since the device started.
     #[serde(default)]
     pub scans: u64,
+    /// Scans of only the paths the file watcher reported, or of one file looked at again.
+    #[serde(default)]
+    pub path_scans: u64,
     /// Files a peer offers that are not being received: they wait for a decision (a name that differs
     /// only in letter case) or cannot be written (a link in the way). Not part of `need_files`.
     #[serde(default)]
@@ -367,6 +370,7 @@ pub fn state_view(inner: &Inner) -> StateView {
                 need_bytes,
                 error: f.last_error.lock().expect("error lock").clone(),
                 scans: f.scans.load(std::sync::atomic::Ordering::Relaxed),
+                path_scans: f.path_scans.load(std::sync::atomic::Ordering::Relaxed),
                 blocked_files: blocked.len() as u64,
                 blocked: blocked
                     .iter()
@@ -473,8 +477,12 @@ fn pairing_view(inner: &Inner) -> PairingView {
     }
 }
 
+// Handlers that read or write the index do it through `node::blocking`, on the blocking pool: a
+// slow query or a write waiting for its turn no longer holds up a runtime worker (and with it the
+// connections and transfers scheduled there).
+
 async fn get_state(State(st): State<Arc<ApiState>>) -> ApiResult<StateView> {
-    Ok(Json(state_view(&st.inner)))
+    Ok(Json(node::blocking(&st.inner, |inner| Ok(state_view(inner))).await?))
 }
 
 #[derive(Deserialize)]
@@ -485,7 +493,10 @@ struct HistoryQuery {
 
 async fn get_history(State(st): State<Arc<ApiState>>, Query(q): Query<HistoryQuery>) -> ApiResult<Vec<HistoryEvent>> {
     let limit = q.limit.unwrap_or(200).clamp(1, 5000);
-    Ok(Json(st.inner.db.history(limit, q.folder.as_deref())?))
+    let folder = q.folder;
+    Ok(Json(
+        node::blocking(&st.inner, move |inner| inner.db.history(limit, folder.as_deref())).await?,
+    ))
 }
 
 #[derive(Deserialize)]
@@ -494,13 +505,19 @@ struct ConflictQuery {
 }
 
 async fn get_conflicts(State(st): State<Arc<ApiState>>, Query(q): Query<ConflictQuery>) -> ApiResult<Vec<ConflictRow>> {
-    Ok(Json(sync::conflict_list(&st.inner, q.all.unwrap_or(false))?))
+    let all = q.all.unwrap_or(false);
+    Ok(Json(
+        node::blocking(&st.inner, move |inner| sync::conflict_list(inner, all)).await?,
+    ))
 }
 
 async fn post_resolve(State(st): State<Arc<ApiState>>, Path(id): Path<String>, body: Bytes) -> ApiResult<Ack> {
     let id: i64 = id.parse().map_err(|_| ApiError::bad("conflict id must be a number"))?;
     let req: ResolveRequest = parse(&body)?;
-    if st.inner.db.conflict(id)?.is_none() {
+    if node::blocking(&st.inner, move |inner| inner.db.conflict(id))
+        .await?
+        .is_none()
+    {
         return Err(ApiError::not_found(format!("no conflict {id}")));
     }
     sync::resolve_choice(&st.inner, id, req.choice).await?;
@@ -508,7 +525,7 @@ async fn post_resolve(State(st): State<Arc<ApiState>>, Path(id): Path<String>, b
 }
 
 async fn post_invite(State(st): State<Arc<ApiState>>) -> ApiResult<InvitationView> {
-    let i = node::open_invitation(&st.inner);
+    let i = node::blocking(&st.inner, |inner| Ok(node::open_invitation(inner))).await?;
     Ok(Json(InvitationView {
         formatted: pairing::format_code(&i.code),
         code: i.code,
@@ -563,46 +580,59 @@ async fn post_folder(State(st): State<Arc<ApiState>>, body: Bytes) -> ApiResult<
     for p in &req.peers {
         peers.push(DeviceId::parse(p).ok_or_else(|| ApiError::bad(format!("invalid device id {p}")))?);
     }
-    let row = node::add_folder(&st.inner, &PathBuf::from(&req.path), &req.id, &peers)?;
+    let path = PathBuf::from(&req.path);
+    let id = req.id;
+    let row = node::blocking(&st.inner, move |inner| node::add_folder(inner, &path, &id, &peers)).await?;
     Ok(Json(row))
 }
 
 async fn post_limit(State(st): State<Arc<ApiState>>, body: Bytes) -> ApiResult<Ack> {
     let req: LimitRequest = parse(&body)?;
-    let inner = &st.inner;
-    let detail = match &req.peer {
-        None => {
-            // Written to config.toml too (atomically), so the default survives a restart the way
-            // per-device limits, kept in the index, already did.
-            let mut cfg = inner.home.load_config()?;
-            cfg.limits.upload_bytes_per_sec = req.bytes_per_sec;
-            inner.home.save_config(&cfg)?;
-            inner
-                .default_limit
-                .store(req.bytes_per_sec, std::sync::atomic::Ordering::Relaxed);
-            format!("default upload limit per device: {}", describe_rate(req.bytes_per_sec))
-        }
-        Some(p) => {
-            let id = DeviceId::parse(p).ok_or_else(|| ApiError::bad("invalid device id"))?;
-            let limit = if req.use_default { None } else { Some(req.bytes_per_sec) };
-            if !inner.db.set_peer_limit(&id, limit)? {
-                return Err(ApiError::not_found(format!("device {id} is not paired")));
-            }
-            format!(
-                "upload limit to {}: {}",
-                inner.peer_name(&id),
-                limit.map(describe_rate).unwrap_or_else(|| "the default".into())
-            )
-        }
+    let peer = match &req.peer {
+        None => None,
+        Some(p) => Some(DeviceId::parse(p).ok_or_else(|| ApiError::bad("invalid device id"))?),
     };
-    inner.refresh_limits();
-    inner.history(HistoryEvent {
-        kind: "limit-changed".into(),
-        device_id: Some(inner.device_id.to_string()),
-        device_name: Some(inner.name.clone()),
-        detail: Some(detail),
-        ..Default::default()
-    });
+    let (bytes_per_sec, use_default) = (req.bytes_per_sec, req.use_default);
+    // `Err(device)` when the device is not paired.
+    let done = node::blocking(&st.inner, move |inner| {
+        let detail = match peer {
+            None => {
+                // Written to config.toml too (atomically), so the default survives a restart the way
+                // per-device limits, kept in the index, already did.
+                let mut cfg = inner.home.load_config()?;
+                cfg.limits.upload_bytes_per_sec = bytes_per_sec;
+                inner.home.save_config(&cfg)?;
+                inner
+                    .default_limit
+                    .store(bytes_per_sec, std::sync::atomic::Ordering::Relaxed);
+                format!("default upload limit per device: {}", describe_rate(bytes_per_sec))
+            }
+            Some(id) => {
+                let limit = if use_default { None } else { Some(bytes_per_sec) };
+                if !inner.db.set_peer_limit(&id, limit)? {
+                    return Ok(Err(id));
+                }
+                format!(
+                    "upload limit to {}: {}",
+                    inner.peer_name(&id),
+                    limit.map(describe_rate).unwrap_or_else(|| "the default".into())
+                )
+            }
+        };
+        inner.refresh_limits();
+        inner.history(HistoryEvent {
+            kind: "limit-changed".into(),
+            device_id: Some(inner.device_id.to_string()),
+            device_name: Some(inner.name.clone()),
+            detail: Some(detail),
+            ..Default::default()
+        });
+        Ok(Ok(()))
+    })
+    .await?;
+    if let Err(id) = done {
+        return Err(ApiError::not_found(format!("device {id} is not paired")));
+    }
     ok()
 }
 

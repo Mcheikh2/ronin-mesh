@@ -2,12 +2,12 @@
 //! pairing sessions. File transfer and conflict handling are in `sync`.
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeSet, HashMap, HashSet},
     net::SocketAddr,
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, RwLock,
-        atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -50,6 +50,36 @@ pub const MAX_HANDSHAKES: usize = 16;
 pub const PING_EVERY: Duration = Duration::from_secs(30);
 /// ...and is closed when nothing at all arrived for this long (a peer that vanished without closing).
 pub const IDLE_TIMEOUT: Duration = Duration::from_secs(100);
+/// A folder is scanned in full at least this often...
+pub const FULL_SCAN_MIN: Duration = Duration::from_secs(30);
+/// ...and, while its file watcher works, at most this rarely: twenty times as long as the last full
+/// scan took, between the two.
+pub const FULL_SCAN_MAX: Duration = Duration::from_secs(600);
+/// More changed paths than this between two scans are scanned as a whole folder.
+pub const MAX_DIRTY_PATHS: usize = 4096;
+
+/// What the file watcher reported since the last scan.
+#[derive(Debug, Default)]
+pub struct Dirty {
+    /// Relative paths of the changed entries (files or directories).
+    pub paths: BTreeSet<String>,
+    /// Scan the whole folder: the watcher lost events, a name could not be mapped, too many paths, or
+    /// the folder was just added.
+    pub full: bool,
+}
+
+/// Runs blocking work (index queries and writes, file system calls) on tokio's blocking pool, so the
+/// async workers keep serving connections and the API while it waits for the index or the disk.
+pub async fn blocking<T, F>(inner: &Arc<Inner>, f: F) -> Result<T>
+where
+    T: Send + 'static,
+    F: FnOnce(&Arc<Inner>) -> Result<T> + Send + 'static,
+{
+    let inner = inner.clone();
+    tokio::task::spawn_blocking(move || f(&inner))
+        .await
+        .map_err(|e| anyhow!("index task failed: {e}"))?
+}
 
 /// A folder's live state.
 pub struct FolderRt {
@@ -64,11 +94,17 @@ pub struct FolderRt {
     /// (files, bytes) still needed from peers, refreshed by the puller.
     pub need: Mutex<(u64, u64)>,
     pub last_error: Mutex<Option<String>>,
-    /// Scans finished since the device started (shown in the API; a test counts them).
+    /// Whole-folder scans finished since the device started (shown in the API; tests count them).
     pub scans: AtomicU64,
+    /// Scans of only some paths (what the watcher reported, or one file the puller looked at again).
+    pub path_scans: AtomicU64,
     /// Paths a peer offers that wait on something other than a transfer, with the reason: a name that
     /// differs only in case from one here (a decision), or a link in the way. Not counted as needed.
     pub blocked: Mutex<std::collections::BTreeMap<String, String>>,
+    /// Changes the file watcher reported, scanned by path at the next scan.
+    pub dirty: Mutex<Dirty>,
+    /// The file watcher is running for this folder.
+    pub watching: AtomicBool,
 }
 
 /// One authenticated connection to a paired device.
@@ -459,7 +495,13 @@ pub fn start_folder(inner: &Arc<Inner>, row: FolderRow) -> Result<Arc<FolderRt>>
         need: Mutex::new((0, 0)),
         last_error: Mutex::new(None),
         scans: AtomicU64::new(0),
+        path_scans: AtomicU64::new(0),
         blocked: Mutex::new(Default::default()),
+        dirty: Mutex::new(Dirty {
+            full: true,
+            ..Default::default()
+        }),
+        watching: AtomicBool::new(false),
     });
     inner
         .folders
@@ -531,17 +573,42 @@ pub fn add_folder(inner: &Arc<Inner>, path: &Path, folder_id: &str, peers: &[Dev
     Ok(row)
 }
 
+/// Scans a folder when its watcher reports changes (only the reported paths) and, as a safety net for
+/// anything the watcher missed, in full every so often. Before, every report scanned the whole
+/// folder: a device receiving files rescanned all of them after each batch it wrote, so a first sync
+/// slowed down as the folder grew (`docs/MEASUREMENTS.md`).
 async fn scan_loop(inner: Arc<Inner>, folder: Arc<FolderRt>) {
     let mut shutdown = inner.shutdown.subscribe();
+    let mut every = FULL_SCAN_MIN;
+    let mut last_full = Instant::now();
     loop {
+        let wait = every.saturating_sub(last_full.elapsed());
         tokio::select! {
             _ = folder.scan_requested.notified() => {}
-            _ = tokio::time::sleep(Duration::from_secs(30)) => {}
+            _ = tokio::time::sleep(wait) => {}
             _ = shutdown.changed() => return,
         }
         // Let a burst of file events settle.
         tokio::time::sleep(Duration::from_millis(300)).await;
-        if let Err(e) = run_scan(&inner, &folder).await {
+        let dirty = std::mem::take(&mut *folder.dirty.lock().expect("dirty lock"));
+        let result = if dirty.full || last_full.elapsed() >= every {
+            let r = run_scan(&inner, &folder).await;
+            last_full = Instant::now();
+            every = match &r {
+                Ok(o) if folder.watching.load(Ordering::Relaxed) => {
+                    let took = o.times.load + o.times.walk + o.times.hash + o.times.write;
+                    (took * 20).clamp(FULL_SCAN_MIN, FULL_SCAN_MAX)
+                }
+                _ => FULL_SCAN_MIN,
+            };
+            r
+        } else if !dirty.paths.is_empty() {
+            let _guard = folder.lock.lock().await;
+            scan_with(&inner, &folder, Some(dirty.paths)).await
+        } else {
+            continue;
+        };
+        if let Err(e) = result {
             warn!(folder = %folder.row.folder_id, "scan failed: {e:#}");
             *folder.last_error.lock().expect("error lock") = Some(format!("{e:#}"));
         }
@@ -554,37 +621,40 @@ pub async fn run_scan(inner: &Arc<Inner>, folder: &Arc<FolderRt>) -> Result<scan
     scan_locked(inner, folder).await
 }
 
-/// Scans a folder; the caller holds the folder lock.
+/// Scans a whole folder; the caller holds the folder lock.
 pub async fn scan_locked(inner: &Arc<Inner>, folder: &Arc<FolderRt>) -> Result<scan::ScanOutcome> {
-    let inner2 = inner.clone();
+    scan_with(inner, folder, None).await
+}
+
+/// Scans only `paths` (relative files or directories) of a folder; the caller holds the folder lock.
+pub async fn scan_paths_locked(
+    inner: &Arc<Inner>,
+    folder: &Arc<FolderRt>,
+    paths: BTreeSet<String>,
+) -> Result<scan::ScanOutcome> {
+    scan_with(inner, folder, Some(paths)).await
+}
+
+/// Scans a whole folder, or only `paths` (relative files or directories) in it; the caller holds the
+/// folder lock.
+async fn scan_with(
+    inner: &Arc<Inner>,
+    folder: &Arc<FolderRt>,
+    paths: Option<BTreeSet<String>>,
+) -> Result<scan::ScanOutcome> {
     let folder_id = folder.row.folder_id.clone();
     let started = Instant::now();
-    let outcome = tokio::task::spawn_blocking(move || {
-        let row = inner2
+    let count = paths.as_ref().map(|p| p.len());
+    let outcome = blocking(inner, move |inner| {
+        let row = inner
             .db
             .folder(&folder_id)?
             .ok_or_else(|| anyhow!("folder {folder_id} vanished"))?;
-        scan::scan(
-            &inner2.db,
-            &row,
-            inner2.short_id,
-            &inner2.name,
-            inner2.device_id.as_str(),
-            now_ms(),
-        )
-    })
-    .await??;
-    folder.scans.fetch_add(1, Ordering::Relaxed);
-    debug!(
-        folder = %folder.row.folder_id,
-        changes = outcome.changes.len(),
-        unchanged = outcome.unchanged,
-        ms = started.elapsed().as_millis() as u64,
-        "scan finished"
-    );
-    *folder.last_error.lock().expect("error lock") = None;
-    if !outcome.changes.is_empty() {
-        let now = now_ms();
+        let me = (inner.short_id, inner.name.as_str(), inner.device_id.as_str());
+        let outcome = match &paths {
+            None => scan::scan(&inner.db, &row, me.0, me.1, me.2, now_ms())?,
+            Some(p) => scan::scan_paths(&inner.db, &row, p, me.0, me.1, me.2, now_ms())?,
+        };
         let deleted: Vec<&str> = outcome
             .changes
             .iter()
@@ -592,14 +662,36 @@ pub async fn scan_locked(inner: &Arc<Inner>, folder: &Arc<FolderRt>) -> Result<s
             .map(|c| c.path.as_str())
             .collect();
         if !deleted.is_empty() {
-            let fid = folder.row.folder_id.clone();
+            let now = now_ms();
             inner.db.write(|tx| {
                 for p in &deleted {
-                    db::resolve_conflicts(tx, &fid, p, "conflict copy deleted", now)?;
+                    db::resolve_conflicts(tx, &folder_id, p, "conflict copy deleted", now)?;
                 }
                 Ok(())
             })?;
         }
+        Ok(outcome)
+    })
+    .await?;
+    match count {
+        None => folder.scans.fetch_add(1, Ordering::Relaxed),
+        Some(_) => folder.path_scans.fetch_add(1, Ordering::Relaxed),
+    };
+    debug!(
+        folder = %folder.row.folder_id,
+        full = count.is_none(),
+        paths = count.unwrap_or(0),
+        changes = outcome.changes.len(),
+        unchanged = outcome.unchanged,
+        ms = started.elapsed().as_millis() as u64,
+        load_ms = outcome.times.load.as_millis() as u64,
+        walk_ms = outcome.times.walk.as_millis() as u64,
+        hash_ms = outcome.times.hash.as_millis() as u64,
+        write_ms = outcome.times.write.as_millis() as u64,
+        "scan finished"
+    );
+    *folder.last_error.lock().expect("error lock") = None;
+    if !outcome.changes.is_empty() {
         info!(folder = %folder.row.folder_id, changes = outcome.changes.len(), "local changes indexed");
         notify_changed(inner, folder);
     }
@@ -614,16 +706,47 @@ pub fn notify_changed(inner: &Inner, folder: &FolderRt) {
     folder.wake_puller.notify_one();
 }
 
+/// Adds what the watcher reported to the folder's dirty set: `None` means scan everything.
+fn note_changes(folder: &FolderRt, reported: Option<Vec<PathBuf>>) {
+    let mut d = folder.dirty.lock().expect("dirty lock");
+    match reported {
+        None => d.full = true,
+        Some(paths) => {
+            for p in paths {
+                match pathsafe::from_local(&folder.root, &p) {
+                    Some(rel) => {
+                        d.paths.insert(rel);
+                    }
+                    // The folder itself, or a name that cannot be synced: look at everything.
+                    None => d.full = true,
+                }
+            }
+        }
+    }
+    if d.full || d.paths.len() > MAX_DIRTY_PATHS {
+        d.full = true;
+        d.paths.clear();
+    }
+}
+
 async fn watch_loop(inner: Arc<Inner>, folder: Arc<FolderRt>) {
     use notify::Watcher;
-    let (tx, mut rx) = mpsc::unbounded_channel();
+    let (tx, mut rx) = mpsc::unbounded_channel::<Option<Vec<PathBuf>>>();
     let temp = folder.root.join(pathsafe::TEMP_DIR);
     let mut watcher = match notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
-        if let Ok(ev) = res
-            && ev.paths.iter().any(|p| !p.starts_with(&temp))
-        {
-            let _ = tx.send(());
-        }
+        let reported = match res {
+            // The watcher lost events (its buffer overflowed): everything is scanned.
+            Ok(ev) if ev.need_rescan() => None,
+            Ok(ev) => {
+                let paths: Vec<PathBuf> = ev.paths.into_iter().filter(|p| !p.starts_with(&temp)).collect();
+                if paths.is_empty() {
+                    return;
+                }
+                Some(paths)
+            }
+            Err(_) => None,
+        };
+        let _ = tx.send(reported);
     }) {
         Ok(w) => w,
         Err(e) => {
@@ -635,11 +758,16 @@ async fn watch_loop(inner: Arc<Inner>, folder: Arc<FolderRt>) {
         warn!(folder = %folder.row.folder_id, "cannot watch {}: {e}; relying on periodic scans", folder.root.display());
         return;
     }
+    folder.watching.store(true, Ordering::Relaxed);
     let mut shutdown = inner.shutdown.subscribe();
     loop {
         tokio::select! {
             ev = rx.recv() => {
-                if ev.is_none() { return; }
+                let Some(reported) = ev else {
+                    folder.watching.store(false, Ordering::Relaxed);
+                    return;
+                };
+                note_changes(&folder, reported);
                 folder.scan_requested.notify_one();
             }
             _ = shutdown.changed() => return,
@@ -694,7 +822,11 @@ async fn handle_incoming(inner: Arc<Inner>, stream: TcpStream, addr: SocketAddr)
         .map_err(|_| anyhow!("no first message"))??;
     drop(guard);
     let remote_id = est.remote.device_id();
-    let peer = inner.db.peers()?.into_iter().find(|p| p.public_key == est.remote);
+    let remote_key = est.remote;
+    let peer = blocking(&inner, move |i| {
+        Ok(i.db.peers()?.into_iter().find(|p| p.public_key == remote_key))
+    })
+    .await?;
     match (peer, first) {
         (
             Some(peer),
@@ -732,7 +864,7 @@ async fn dial_loop(inner: Arc<Inner>) {
             _ = tokio::time::sleep(Duration::from_millis(700)) => {}
             _ = shutdown.changed() => return,
         }
-        let peers = match inner.db.peers() {
+        let peers = match blocking(&inner, |i| i.db.peers()).await {
             Ok(p) => p,
             Err(e) => {
                 warn!("reading peers: {e:#}");
@@ -869,28 +1001,36 @@ async fn run_peer(
         }
         conns.insert(peer.device_id.clone(), conn.clone());
     }
-    // Remember where the peer listens (its source IP with the port it announced).
-    if let Some(port) = hello.1 {
-        let a = SocketAddr::new(addr.ip(), port).to_string();
-        if peer.address.as_deref() != Some(a.as_str()) {
-            let _ = inner.db.set_peer_address(&peer.device_id, &a);
-        }
-    }
     info!(peer = %peer.device_id, name = %peer.name, %addr, dialed, "connected");
-    inner.history(HistoryEvent {
-        kind: "peer-connected".into(),
-        device_id: Some(peer.device_id.to_string()),
-        device_name: Some(peer.name.clone()),
-        detail: Some(addr.to_string()),
-        ..Default::default()
-    });
+    {
+        // Remember where the peer listens (its source IP with the port it announced).
+        let listen = hello.1.map(|port| SocketAddr::new(addr.ip(), port).to_string());
+        let peer = peer.clone();
+        let _ = blocking(&inner, move |i| {
+            if let Some(a) = listen.filter(|a| peer.address.as_deref() != Some(a.as_str())) {
+                let _ = i.db.set_peer_address(&peer.device_id, &a);
+            }
+            i.history(HistoryEvent {
+                kind: "peer-connected".into(),
+                device_id: Some(peer.device_id.to_string()),
+                device_name: Some(peer.name.clone()),
+                detail: Some(addr.to_string()),
+                ..Default::default()
+            });
+            Ok(())
+        })
+        .await;
+    }
 
     let writer = tokio::spawn(writer_task(conn.clone(), tx, out_rx));
-    handle_hello(&inner, &conn, &hello.2);
-    let result = reader_loop(&inner, &conn, &mut rx).await;
+    let (index_tx, index_rx) = mpsc::channel::<IndexWork>(16);
+    let indexer = tokio::spawn(index_task(inner.clone(), conn.clone(), index_rx));
+    let _ = index_tx.send(IndexWork::Hello(hello.2)).await;
+    let result = reader_loop(&inner, &conn, &mut rx, &index_tx).await;
 
     conn.close();
     writer.abort();
+    indexer.abort();
     conn.pending.lock().expect("pending lock").clear();
     {
         let mut conns = inner.conns.lock().expect("conns lock");
@@ -914,15 +1054,58 @@ async fn run_peer(
     };
     info!(peer = %peer.device_id, %reason, "disconnected");
     if !inner.is_shutting_down() {
-        inner.history(HistoryEvent {
-            kind: "peer-disconnected".into(),
-            device_id: Some(peer.device_id.to_string()),
-            device_name: Some(peer.name.clone()),
-            detail: Some(reason),
-            ..Default::default()
-        });
+        let _ = blocking(&inner, move |i| {
+            i.history(HistoryEvent {
+                kind: "peer-disconnected".into(),
+                device_id: Some(peer.device_id.to_string()),
+                device_name: Some(peer.name.clone()),
+                detail: Some(reason),
+                ..Default::default()
+            });
+            Ok(())
+        })
+        .await;
     }
     result
+}
+
+/// Index work a connection's reader hands on, kept in the order it arrived.
+enum IndexWork {
+    Hello(Vec<FolderAnnounce>),
+    Update {
+        folder: String,
+        index_id: u64,
+        max_sequence: u64,
+        entries: Vec<FileEntry>,
+    },
+}
+
+/// Handles a connection's Hello messages and stores its index updates, one at a time and in order, on
+/// the blocking pool. Before, the reader stored each update itself, so while another write held the
+/// index (indexing a large folder took seconds) it stopped reading the connection, chunk answers
+/// included. A refused entry closes the connection, as before.
+async fn index_task(inner: Arc<Inner>, conn: Arc<PeerConn>, mut rx: mpsc::Receiver<IndexWork>) {
+    while let Some(work) = rx.recv().await {
+        let c = conn.clone();
+        let done = blocking(&inner, move |i| match work {
+            IndexWork::Hello(folders) => {
+                handle_hello(i, &c, &folders);
+                Ok(())
+            }
+            IndexWork::Update {
+                folder,
+                index_id,
+                max_sequence,
+                entries,
+            } => handle_index_update(i, &c, &folder, index_id, max_sequence, entries),
+        })
+        .await;
+        if let Err(e) = done {
+            info!(peer = %conn.device_id, "closing the connection: {e:#}");
+            conn.close();
+            return;
+        }
+    }
 }
 
 async fn writer_task(conn: Arc<PeerConn>, mut tx: Sender<OwnedWriteHalf>, mut out: mpsc::Receiver<Message>) {
@@ -946,7 +1129,12 @@ async fn writer_task(conn: Arc<PeerConn>, mut tx: Sender<OwnedWriteHalf>, mut ou
     conn.close();
 }
 
-async fn reader_loop(inner: &Arc<Inner>, conn: &Arc<PeerConn>, rx: &mut Receiver<OwnedReadHalf>) -> Result<()> {
+async fn reader_loop(
+    inner: &Arc<Inner>,
+    conn: &Arc<PeerConn>,
+    rx: &mut Receiver<OwnedReadHalf>,
+    index: &mpsc::Sender<IndexWork>,
+) -> Result<()> {
     let mut closed = conn.closed.subscribe();
     let mut shutdown = inner.shutdown.subscribe();
     loop {
@@ -963,15 +1151,13 @@ async fn reader_loop(inner: &Arc<Inner>, conn: &Arc<PeerConn>, rx: &mut Receiver
         };
         conn.bytes_in.fetch_add(rx.wire_bytes - before, Ordering::Relaxed);
         match msg {
-            Message::Hello { folders, .. } => handle_hello(inner, conn, &folders),
-            Message::IndexRequest { folder, since } => {
-                if inner.db.shared_with(&folder, &conn.device_id)? {
-                    if let Some(rt) = inner.folder(&folder) {
-                        tokio::spawn(push_index(inner.clone(), conn.clone(), rt, since));
-                    }
-                } else {
-                    debug!(peer = %conn.device_id, %folder, "index request for a folder not shared with it");
+            Message::Hello { folders, .. } => {
+                if index.send(IndexWork::Hello(folders)).await.is_err() {
+                    return Ok(());
                 }
+            }
+            Message::IndexRequest { folder, since } => {
+                tokio::spawn(push_index(inner.clone(), conn.clone(), folder, since));
             }
             Message::IndexUpdate {
                 folder,
@@ -979,7 +1165,15 @@ async fn reader_loop(inner: &Arc<Inner>, conn: &Arc<PeerConn>, rx: &mut Receiver
                 max_sequence,
                 entries,
             } => {
-                handle_index_update(inner, conn, &folder, index_id, max_sequence, entries)?;
+                let work = IndexWork::Update {
+                    folder,
+                    index_id,
+                    max_sequence,
+                    entries,
+                };
+                if index.send(work).await.is_err() {
+                    return Ok(());
+                }
             }
             Message::ChunkRequest { id, folder, hash, len } => {
                 if conn.serving.load(Ordering::Relaxed) >= MAX_SERVING {
@@ -1093,20 +1287,31 @@ fn handle_index_update(
     Ok(())
 }
 
-async fn push_index(inner: Arc<Inner>, conn: Arc<PeerConn>, folder: Arc<FolderRt>, since: u64) {
+async fn push_index(inner: Arc<Inner>, conn: Arc<PeerConn>, folder_id: String, since: u64) {
+    let (dev, fid) = (conn.device_id.clone(), folder_id.clone());
+    if !blocking(&inner, move |i| i.db.shared_with(&fid, &dev))
+        .await
+        .unwrap_or(false)
+    {
+        debug!(peer = %conn.device_id, folder = %folder_id, "index request for a folder not shared with it");
+        return;
+    }
+    let Some(folder) = inner.folder(&folder_id) else { return };
     let mut changed = folder.changed.subscribe();
     let mut closed = conn.closed.subscribe();
     let mut sent = since;
     let mut first = true;
     loop {
-        let entries = match inner.db.entries_since(&folder.row.folder_id, sent, 500) {
-            Ok(e) => e,
+        // Read with the peer's own versions left out (echoes of what it sent), off the async workers.
+        let (dev, fid) = (conn.device_id.clone(), folder_id.clone());
+        let (entries, reached) = match blocking(&inner, move |i| i.db.entries_for_peer(&dev, &fid, sent, 500)).await {
+            Ok(x) => x,
             Err(e) => {
                 warn!("reading the index: {e:#}");
                 return;
             }
         };
-        if entries.is_empty() {
+        if reached == sent {
             if first {
                 let max = *folder.changed.borrow();
                 let msg = Message::IndexUpdate {
@@ -1127,25 +1332,12 @@ async fn push_index(inner: Arc<Inner>, conn: Arc<PeerConn>, folder: Arc<FolderRt
             continue;
         }
         first = false;
-        sent = entries.last().map(|e| e.sequence).unwrap_or(sent);
-        // Leave out versions the peer already announced to us (echoes of what it sent).
-        let filtered: Vec<FileEntry> = entries
-            .into_iter()
-            .filter(|e| {
-                inner
-                    .db
-                    .remote_version(&conn.device_id, &folder.row.folder_id, &e.path)
-                    .ok()
-                    .flatten()
-                    .as_ref()
-                    != Some(&e.version)
-            })
-            .collect();
+        sent = reached;
         let msg = Message::IndexUpdate {
             folder: folder.row.folder_id.clone(),
             index_id: folder.row.index_id,
             max_sequence: sent,
-            entries: filtered,
+            entries,
         };
         if conn.out.send(msg).await.is_err() {
             return;
@@ -1154,16 +1346,20 @@ async fn push_index(inner: Arc<Inner>, conn: Arc<PeerConn>, folder: Arc<FolderRt
 }
 
 async fn serve_chunk(inner: Arc<Inner>, conn: Arc<PeerConn>, id: u32, folder: String, hash: [u8; 32], len: u32) {
-    let data = if inner.db.shared_with(&folder, &conn.device_id).unwrap_or(false) {
-        match inner.folder(&folder) {
-            Some(rt) => crate::sync::read_local_chunk(&inner, &rt, &hash, len).await,
-            None => None,
+    let dev = conn.device_id.clone();
+    let data = blocking(&inner, move |i| {
+        if !i.db.shared_with(&folder, &dev)? {
+            return Ok(None);
         }
-    } else {
-        None
-    };
+        Ok(i.folder(&folder)
+            .and_then(|rt| crate::sync::read_local_chunk_now(i, &rt, &hash, len))
+            .map(|d| (d, folder)))
+    })
+    .await
+    .ok()
+    .flatten();
     let msg = match data {
-        Some(data) => {
+        Some((data, folder)) => {
             conn.sent_folders
                 .lock()
                 .expect("sent lock")
@@ -1347,7 +1543,7 @@ async fn finish_pairing(
     let accepted = pairing::exchange_decisions(rx, tx, drx, Duration::from_secs(600)).await;
     match accepted {
         Ok(true) => {
-            inner.db.add_peer(&PeerRow {
+            let row = PeerRow {
                 device_id: peer_id.clone(),
                 public_key: remote,
                 name: verified.peer_name.clone(),
@@ -1355,26 +1551,36 @@ async fn finish_pairing(
                 paired_ms: now_ms(),
                 sas: verified.sas.clone(),
                 limit_bps: None,
-            })?;
+            };
+            blocking(inner, move |i| {
+                i.db.add_peer(&row)?;
+                i.history(HistoryEvent {
+                    kind: "paired".into(),
+                    device_id: Some(row.device_id.to_string()),
+                    device_name: Some(row.name.clone()),
+                    detail: Some(format!("SAS {} confirmed on both devices", row.sas)),
+                    ..Default::default()
+                });
+                Ok(())
+            })
+            .await?;
             update_session(inner, session, |s| s.phase = PairPhase::Paired);
-            inner.history(HistoryEvent {
-                kind: "paired".into(),
-                device_id: Some(peer_id.to_string()),
-                device_name: Some(verified.peer_name.clone()),
-                detail: Some(format!("SAS {} confirmed on both devices", verified.sas)),
-                ..Default::default()
-            });
             Ok(true)
         }
         Ok(false) => {
             update_session(inner, session, |s| s.phase = PairPhase::Rejected);
-            inner.history(HistoryEvent {
+            let ev = HistoryEvent {
                 kind: "pairing-rejected".into(),
                 device_id: Some(peer_id.to_string()),
                 device_name: Some(verified.peer_name.clone()),
                 detail: Some(format!("SAS {} was not confirmed on both devices", verified.sas)),
                 ..Default::default()
-            });
+            };
+            let _ = blocking(inner, move |i| {
+                i.history(ev);
+                Ok(())
+            })
+            .await;
             Ok(false)
         }
         Err(e) => Err(e.into()),
@@ -1441,7 +1647,7 @@ async fn inviter_session(
                 s.phase = PairPhase::Failed;
                 s.error = Some(e.to_string());
             });
-            inner.history(HistoryEvent {
+            let ev = HistoryEvent {
                 kind: "pairing-failed".into(),
                 device_id: Some(est.remote.device_id().to_string()),
                 device_name: Some(proto::clean_name(&peer_name)),
@@ -1451,7 +1657,12 @@ async fn inviter_session(
                     e.to_string()
                 }),
                 ..Default::default()
-            });
+            };
+            let _ = blocking(&inner, move |i| {
+                i.history(ev);
+                Ok(())
+            })
+            .await;
             return Err(e.into());
         }
     };
@@ -1488,11 +1699,16 @@ pub fn join(inner: &Arc<Inner>, code: String, addr: SocketAddr) -> u64 {
                     s.error = Some(format!("{e:#}"));
                 }
             });
-            inner.history(HistoryEvent {
-                kind: "pairing-failed".into(),
-                detail: Some(format!("joining {addr}: {e:#}")),
-                ..Default::default()
-            });
+            let detail = format!("joining {addr}: {e:#}");
+            let _ = blocking(&inner, move |i| {
+                i.history(HistoryEvent {
+                    kind: "pairing-failed".into(),
+                    detail: Some(detail),
+                    ..Default::default()
+                });
+                Ok(())
+            })
+            .await;
         }
     });
     session
@@ -1509,7 +1725,12 @@ async fn joiner_session(inner: &Arc<Inner>, session: u64, code: &str, addr: Sock
     if est.remote == inner.identity.public() {
         bail!("{addr} is this device");
     }
-    if inner.db.peers()?.iter().any(|p| p.public_key == est.remote) {
+    let remote_key = est.remote;
+    if blocking(inner, move |i| {
+        Ok(i.db.peers()?.iter().any(|p| p.public_key == remote_key))
+    })
+    .await?
+    {
         bail!("the device at {addr} is already paired");
     }
     let mut rx = est.receiver(rd);

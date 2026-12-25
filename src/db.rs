@@ -1,9 +1,14 @@
 //! The SQLite index: paired devices, folders, the local and remote file indexes, chunk locations,
 //! resumable transfers, history and conflicts. All SQL lives here.
 
-use std::{path::Path, sync::Mutex};
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+    sync::{Condvar, Mutex},
+    time::Duration,
+};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, anyhow};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
 
@@ -232,8 +237,52 @@ pub struct TransferRow {
     pub started_ms: i64,
 }
 
+/// Read connections open at most at once.
+pub const READERS: usize = 6;
+
+/// The index. One connection writes; reads use a small pool of other connections. In WAL mode a
+/// reader sees the last committed state and never waits for the writer, so a long write (indexing a
+/// large folder) no longer holds up the API, chunk serving or the puller's reads, as it did when
+/// every query shared one connection behind one lock.
 pub struct Db {
-    conn: Mutex<Connection>,
+    path: PathBuf,
+    writer: Mutex<Connection>,
+    readers: Mutex<Readers>,
+    reader_free: Condvar,
+}
+
+#[derive(Default)]
+struct Readers {
+    idle: Vec<Connection>,
+    open: usize,
+}
+
+/// A read connection on loan; given back to the pool when dropped.
+struct Lease<'a> {
+    db: &'a Db,
+    conn: Option<Connection>,
+}
+
+impl Drop for Lease<'_> {
+    fn drop(&mut self) {
+        let Some(conn) = self.conn.take() else { return };
+        let mut r = self.db.readers.lock().unwrap_or_else(|p| p.into_inner());
+        if std::thread::panicking() {
+            // Do not reuse a connection a panic may have left inside a statement.
+            r.open -= 1;
+        } else {
+            r.idle.push(conn);
+        }
+        drop(r);
+        self.db.reader_free.notify_one();
+    }
+}
+
+fn open_reader(path: &Path) -> rusqlite::Result<Connection> {
+    let c = Connection::open(path)?;
+    c.busy_timeout(Duration::from_secs(10))?;
+    c.pragma_update(None, "query_only", true)?;
+    Ok(c)
 }
 
 fn chunks_to_blob(chunks: &[ChunkRef]) -> Vec<u8> {
@@ -368,18 +417,52 @@ impl Db {
                 path.display()
             ),
         }
-        Ok(Db { conn: Mutex::new(conn) })
+        Ok(Db {
+            path: path.to_path_buf(),
+            writer: Mutex::new(conn),
+            readers: Mutex::new(Readers::default()),
+            reader_free: Condvar::new(),
+        })
     }
 
-    /// Runs read queries.
+    fn lease(&self) -> Result<Lease<'_>> {
+        let mut r = self.readers.lock().map_err(|_| anyhow!("index lock poisoned"))?;
+        loop {
+            if let Some(conn) = r.idle.pop() {
+                return Ok(Lease {
+                    db: self,
+                    conn: Some(conn),
+                });
+            }
+            if r.open < READERS {
+                r.open += 1;
+                drop(r);
+                return match open_reader(&self.path) {
+                    Ok(conn) => Ok(Lease {
+                        db: self,
+                        conn: Some(conn),
+                    }),
+                    Err(e) => {
+                        self.readers.lock().map_err(|_| anyhow!("index lock poisoned"))?.open -= 1;
+                        self.reader_free.notify_one();
+                        Err(anyhow!(e).context(format!("opening {} to read", self.path.display())))
+                    }
+                };
+            }
+            r = self.reader_free.wait(r).map_err(|_| anyhow!("index lock poisoned"))?;
+        }
+    }
+
+    /// Runs read queries on a read connection: it sees the last committed state and does not wait
+    /// for a write in progress.
     pub fn read<T>(&self, f: impl FnOnce(&Connection) -> rusqlite::Result<T>) -> Result<T> {
-        let conn = self.conn.lock().map_err(|_| anyhow::anyhow!("index lock poisoned"))?;
-        Ok(f(&conn)?)
+        let lease = self.lease()?;
+        Ok(f(lease.conn.as_ref().expect("a lease holds a connection"))?)
     }
 
     /// Runs `f` in one transaction; nothing is written if it fails.
     pub fn write<T>(&self, f: impl FnOnce(&Transaction<'_>) -> rusqlite::Result<T>) -> Result<T> {
-        let mut conn = self.conn.lock().map_err(|_| anyhow::anyhow!("index lock poisoned"))?;
+        let mut conn = self.writer.lock().map_err(|_| anyhow!("index lock poisoned"))?;
         let tx = conn.transaction()?;
         let out = f(&tx)?;
         tx.commit()?;
@@ -556,6 +639,39 @@ impl Db {
         })
     }
 
+    /// Up to `limit` entries changed after `since` (oldest first) without those the peer announced
+    /// itself in exactly that version (echoes of what it sent), and the sequence number reached.
+    pub fn entries_for_peer(
+        &self,
+        peer: &DeviceId,
+        folder: &str,
+        since: u64,
+        limit: usize,
+    ) -> Result<(Vec<FileEntry>, u64)> {
+        self.read(|c| {
+            let mut st = c.prepare_cached(&format!(
+                "SELECT {ENTRY_COLS} FROM files WHERE folder_id = ?1 AND sequence > ?2 ORDER BY sequence LIMIT ?3"
+            ))?;
+            let entries: Vec<FileEntry> = st
+                .query_map(params![folder, since as i64, limit as i64], |r| entry_from_row(r, 0))?
+                .collect::<rusqlite::Result<_>>()?;
+            let reached = entries.last().map(|e| e.sequence).unwrap_or(since);
+            let mut theirs = c.prepare_cached(
+                "SELECT version FROM remote_files WHERE device_id = ?1 AND folder_id = ?2 AND path = ?3",
+            )?;
+            let mut out = Vec::with_capacity(entries.len());
+            for e in entries {
+                let blob: Option<Vec<u8>> = theirs
+                    .query_row(params![peer.as_str(), folder, e.path], |r| r.get(0))
+                    .optional()?;
+                if blob.and_then(|b| VersionVector::from_bytes(&b)).as_ref() != Some(&e.version) {
+                    out.push(e);
+                }
+            }
+            Ok((out, reached))
+        })
+    }
+
     pub fn max_sequence(&self, folder: &str) -> Result<u64> {
         self.read(|c| {
             c.query_row("SELECT sequence FROM folders WHERE folder_id = ?1", [folder], |r| {
@@ -651,6 +767,76 @@ impl Db {
                 params![peer.as_str(), folder, index_id as i64, max_sequence as i64],
             )?;
             Ok(())
+        })
+    }
+
+    /// What the puller looks at in one round: every path where some peer announced a version that
+    /// differs from the local one, with the local record and every peer's entry for it. The join runs
+    /// inside SQLite, so a folder in sync costs one pass over its rows and nothing is copied out; before,
+    /// every local and remote entry was read and decoded on every round.
+    #[allow(clippy::type_complexity)]
+    pub fn need_candidates(&self, folder: &str) -> Result<(HashMap<String, FileRow>, Vec<(DeviceId, FileEntry)>)> {
+        self.read(|c| {
+            let mut st = c.prepare_cached(
+                "SELECT DISTINCT r.path FROM remote_files r
+                 LEFT JOIN files f ON f.folder_id = r.folder_id AND f.path = r.path
+                 WHERE r.folder_id = ?1 AND (f.version IS NULL OR f.version <> r.version)
+                 ORDER BY r.path",
+            )?;
+            let paths: Vec<String> = st.query_map([folder], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+            let mut local = HashMap::new();
+            let mut remote = Vec::new();
+            let mut by_path = c.prepare_cached(&format!(
+                "SELECT device_id, {ENTRY_COLS} FROM remote_files WHERE folder_id = ?1 AND path = ?2 ORDER BY device_id"
+            ))?;
+            for p in paths {
+                if let Some(row) = file_row(c, folder, &p)? {
+                    local.insert(p.clone(), row);
+                }
+                let rows = by_path.query_map(params![folder, p], |r| {
+                    Ok((r.get::<_, String>(0)?, entry_from_row(r, 1)?))
+                })?;
+                for row in rows {
+                    let (id, e) = row?;
+                    if let Some(id) = DeviceId::parse(&id) {
+                        remote.push((id, e));
+                    }
+                }
+            }
+            Ok((local, remote))
+        })
+    }
+
+    /// Local records of these exact paths and of everything below these directories.
+    pub fn files_at(&self, folder: &str, exact: &[String], dirs: &[String]) -> Result<Vec<FileRow>> {
+        self.read(|c| {
+            let mut out = Vec::new();
+            for p in exact {
+                if let Some(r) = file_row(c, folder, p)? {
+                    out.push(r);
+                }
+            }
+            let mut st = c.prepare_cached(&format!(
+                "SELECT {ENTRY_COLS}, local_size, local_mtime FROM files
+                 WHERE folder_id = ?1 AND path >= ?2 AND path < ?3 ORDER BY path"
+            ))?;
+            for d in dirs {
+                // Every path that starts with "d/": from "d/" up to, not including, "d0" ('0' is the
+                // character after '/').
+                let low = format!("{d}/");
+                let high = format!("{d}0");
+                let rows = st.query_map(params![folder, low, high], |r| {
+                    Ok(FileRow {
+                        entry: entry_from_row(r, 0)?,
+                        local_size: r.get::<_, Option<i64>>(9)?.map(|v| v as u64),
+                        local_mtime: r.get(10)?,
+                    })
+                })?;
+                for r in rows {
+                    out.push(r?);
+                }
+            }
+            Ok(out)
         })
     }
 
@@ -804,28 +990,24 @@ impl Db {
 
 /// Local index record for one path.
 pub fn file_row(c: &Connection, folder: &str, path: &str) -> rusqlite::Result<Option<FileRow>> {
-    c.query_row(
-        &format!("SELECT {ENTRY_COLS}, local_size, local_mtime FROM files WHERE folder_id = ?1 AND path = ?2"),
-        params![folder, path],
-        |r| {
-            Ok(FileRow {
-                entry: entry_from_row(r, 0)?,
-                local_size: r.get::<_, Option<i64>>(9)?.map(|v| v as u64),
-                local_mtime: r.get(10)?,
-            })
-        },
-    )
+    let mut st = c.prepare_cached(&format!(
+        "SELECT {ENTRY_COLS}, local_size, local_mtime FROM files WHERE folder_id = ?1 AND path = ?2"
+    ))?;
+    st.query_row(params![folder, path], |r| {
+        Ok(FileRow {
+            entry: entry_from_row(r, 0)?,
+            local_size: r.get::<_, Option<i64>>(9)?.map(|v| v as u64),
+            local_mtime: r.get(10)?,
+        })
+    })
     .optional()
 }
 
 /// Takes the folder's next local sequence number.
 pub fn next_sequence(tx: &Transaction<'_>, folder: &str) -> rusqlite::Result<u64> {
-    tx.query_row(
-        "UPDATE folders SET sequence = sequence + 1 WHERE folder_id = ?1 RETURNING sequence",
-        [folder],
-        |r| r.get::<_, i64>(0),
-    )
-    .map(|v| v as u64)
+    tx.prepare_cached("UPDATE folders SET sequence = sequence + 1 WHERE folder_id = ?1 RETURNING sequence")?
+        .query_row([folder], |r| r.get::<_, i64>(0))
+        .map(|v| v as u64)
 }
 
 /// Writes a local index record (with a fresh sequence number) and replaces the chunk locations of its
@@ -837,30 +1019,26 @@ pub fn put_file(
     local: Option<(u64, i64)>,
 ) -> rusqlite::Result<u64> {
     let seq = next_sequence(tx, folder)?;
-    tx.execute(
-        &format!(
-            "INSERT OR REPLACE INTO files (folder_id, {ENTRY_COLS}, local_size, local_mtime)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)"
-        ),
-        params![
-            folder,
-            entry.path,
-            seq as i64,
-            entry.version.to_bytes(),
-            entry.deleted as i64,
-            entry.size as i64,
-            entry.hash.map(|h| h.to_vec()),
-            chunks_to_blob(&entry.chunks),
-            entry.modified_ms,
-            entry.modified_by as i64,
-            local.map(|l| l.0 as i64),
-            local.map(|l| l.1)
-        ],
-    )?;
-    tx.execute(
-        "DELETE FROM chunks WHERE folder_id = ?1 AND path = ?2",
-        params![folder, entry.path],
-    )?;
+    tx.prepare_cached(&format!(
+        "INSERT OR REPLACE INTO files (folder_id, {ENTRY_COLS}, local_size, local_mtime)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)"
+    ))?
+    .execute(params![
+        folder,
+        entry.path,
+        seq as i64,
+        entry.version.to_bytes(),
+        entry.deleted as i64,
+        entry.size as i64,
+        entry.hash.map(|h| h.to_vec()),
+        chunks_to_blob(&entry.chunks),
+        entry.modified_ms,
+        entry.modified_by as i64,
+        local.map(|l| l.0 as i64),
+        local.map(|l| l.1)
+    ])?;
+    tx.prepare_cached("DELETE FROM chunks WHERE folder_id = ?1 AND path = ?2")?
+        .execute(params![folder, entry.path])?;
     if !entry.deleted {
         let mut st = tx.prepare_cached("INSERT INTO chunks VALUES (?1, ?2, ?3, ?4, ?5)")?;
         let mut offset = 0i64;
@@ -1094,6 +1272,52 @@ mod tests {
         drop(db);
         // Opening again changes nothing.
         assert_eq!(Db::open(&path).unwrap().conflicts(true).unwrap().len(), 1);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn reads_do_not_wait_for_a_long_write() {
+        let (db, dir) = temp_db("readers");
+        db.add_folder(
+            &FolderRow {
+                folder_id: "f".into(),
+                path: "x".into(),
+                index_id: 1,
+                sequence: 0,
+                added_ms: 0,
+            },
+            &[],
+        )
+        .unwrap();
+        db.write(|tx| put_file(tx, "f", &entry("a.txt", 1), Some((10, 99))))
+            .unwrap();
+        let db = std::sync::Arc::new(db);
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let writer = {
+            let db = db.clone();
+            std::thread::spawn(move || {
+                db.write(|tx| {
+                    put_file(tx, "f", &entry("b.txt", 1), Some((10, 99)))?;
+                    started_tx.send(()).unwrap();
+                    // A long write, like the first index of a large folder.
+                    std::thread::sleep(Duration::from_millis(800));
+                    Ok(())
+                })
+                .unwrap();
+            })
+        };
+        started_rx.recv().unwrap();
+        let t = std::time::Instant::now();
+        let rows = db.files("f").unwrap();
+        let waited = t.elapsed();
+        assert!(
+            waited < Duration::from_millis(300),
+            "a read waited {waited:?} for a write in progress"
+        );
+        assert_eq!(rows.len(), 1, "a read sees the state before the write commits");
+        writer.join().unwrap();
+        assert_eq!(db.files("f").unwrap().len(), 2, "and the write afterwards");
+        drop(db);
         let _ = std::fs::remove_dir_all(dir);
     }
 

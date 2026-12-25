@@ -329,3 +329,89 @@ fn large_folder_10k() {
 fn large_folder_100k() {
     run(100_000, 1800);
 }
+
+/// Seconds, for the profile lines.
+fn secs(d: Duration) -> String {
+    format!("{:.2} s", d.as_secs_f64())
+}
+
+/// The parts of a large folder's work measured in-process (no daemons, no ports): the first scan,
+/// unchanged scans, storing a peer's index of the folder, and what one round of the puller reads
+/// (every local and every remote entry). `LARGE_PROFILE_N` picks the folder (default 100,000).
+#[test]
+#[ignore]
+fn profile_large_folder() {
+    use ronin_mesh::{
+        db::{Db, FolderRow},
+        ids::Identity,
+        scan,
+    };
+    let n: usize = std::env::var("LARGE_PROFILE_N")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(100_000);
+    let src = source(n);
+    let tag = format!("profile {n} [this build, {}]", env!("CARGO_PKG_VERSION"));
+    let dir = scratch(&format!("profile-{n}"));
+    let db = Db::open(&dir.join("mesh.db")).unwrap();
+    db.add_folder(
+        &FolderRow {
+            folder_id: "big".into(),
+            path: src.to_string_lossy().into_owned(),
+            index_id: 1,
+            sequence: 0,
+            added_ms: 0,
+        },
+        &[],
+    )
+    .unwrap();
+    for label in ["first scan", "unchanged scan", "unchanged scan again"] {
+        let row = db.folder("big").unwrap().unwrap();
+        let t = Instant::now();
+        let o = scan::scan(&db, &row, 1, "alpha", "alpha-id", ronin_mesh::util::now_ms()).unwrap();
+        record(&format!(
+            "{tag}: {label}: {} in all; reading the index {}, listing the folder {}, hashing {}, writing the index {}; {} changes, {} unchanged",
+            secs(t.elapsed()),
+            secs(o.times.load),
+            secs(o.times.walk),
+            secs(o.times.hash),
+            secs(o.times.write),
+            o.changes.len(),
+            o.unchanged
+        ));
+    }
+    // A peer's index of the same folder, stored the way index updates arrive (1,000 entries each).
+    let peer = Identity::generate().unwrap().device_id();
+    let t = Instant::now();
+    let (mut since, mut batches) = (0u64, 0usize);
+    loop {
+        let batch = db.entries_since("big", since, 1000).unwrap();
+        let Some(last) = batch.last() else { break };
+        since = last.sequence;
+        db.store_remote_entries(&peer, "big", 1, since, &batch).unwrap();
+        batches += 1;
+    }
+    record(&format!(
+        "{tag}: storing a peer's index of the folder ({batches} updates): {}",
+        secs(t.elapsed())
+    ));
+    // What one round of the puller reads before it compares anything.
+    let t = Instant::now();
+    let local = db.files("big").unwrap().len();
+    let t_local = t.elapsed();
+    let t = Instant::now();
+    let remote = db.remote_entries("big").unwrap().len();
+    let t_remote = t.elapsed();
+    let t = Instant::now();
+    let totals = db.folder_totals("big").unwrap();
+    let t_totals = t.elapsed();
+    record(&format!(
+        "{tag}: one pull round reads {local} local entries in {} and {remote} remote entries in {}; the folder totals of one /api/state take {} ({} files)",
+        secs(t_local),
+        secs(t_remote),
+        secs(t_totals),
+        totals.0
+    ));
+    drop(db);
+    let _ = fs::remove_dir_all(&dir);
+}

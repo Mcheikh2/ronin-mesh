@@ -705,3 +705,42 @@ fn a_rename_that_only_changes_case_sends_no_content() {
     a.stop();
     b.stop();
 }
+
+/// A device that receives files looks at each file that arrives, not at its whole folder after every
+/// batch. Before 0.2.0 it rescanned everything each time, so a first sync slowed down as the folder
+/// grew (`docs/MEASUREMENTS.md`, large folders).
+#[test]
+fn receiving_files_does_not_rescan_the_whole_folder() {
+    let _p = ports_lock();
+    let (mut a, mut b) = two("receive-scans");
+    const N: usize = 2000;
+    for i in 0..N {
+        let body = format!("file {i}\n").repeat(1 + i % 7);
+        a.write(&format!("d{:02}/f{i:05}.txt", i % 40), body.as_bytes());
+    }
+    a.add_folder("docs");
+    let folder = |n: &Node| n.state().folders.into_iter().find(|f| f.id == "docs");
+    wait_until("alpha indexed its files", Duration::from_secs(120), || {
+        folder(&a).is_some_and(|f| f.files == N as u64)
+    });
+    b.add_folder("docs");
+    let started = Instant::now();
+    wait_until("bravo has every file", Duration::from_secs(600), || {
+        folder(&b).is_some_and(|f| f.files == N as u64 && f.need_files == 0)
+    });
+    let took = started.elapsed().as_secs_f64();
+    let f = folder(&b).unwrap();
+    record(&format!(
+        "receiving {N} small files took {took:.1} s; meanwhile bravo scanned its whole folder {} times and \
+         single paths {} times",
+        f.scans, f.path_scans
+    ));
+    assert_eq!(b.files().len(), N);
+    assert!(
+        f.scans <= 5,
+        "bravo scanned its whole folder {} times while receiving {N} files",
+        f.scans
+    );
+    a.stop();
+    b.stop();
+}

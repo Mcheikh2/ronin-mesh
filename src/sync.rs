@@ -7,7 +7,7 @@
 //! acknowledgement left it.
 
 use std::{
-    collections::{BTreeMap, HashMap, HashSet, VecDeque},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
     fs::{self, File, OpenOptions},
     io,
     path::{Path, PathBuf},
@@ -16,7 +16,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, anyhow, bail};
-use tokio::task::JoinSet;
+use tokio::{sync::mpsc, task::JoinSet};
 use tracing::{debug, info, warn};
 
 use crate::{
@@ -24,7 +24,7 @@ use crate::{
     conflict::{self, Outcome, Side},
     db::{self, FileRow, HistoryEvent},
     ids::DeviceId,
-    node::{ChunkError, FolderRt, Inner, PeerConn, TransferProgress, notify_changed, scan_locked},
+    node::{ChunkError, FolderRt, Inner, PeerConn, TransferProgress, blocking, notify_changed, scan_paths_locked},
     pathsafe::{self, CaseClash, TEMP_DIR},
     proto::FileEntry,
     scan,
@@ -76,31 +76,31 @@ fn write_all_at(f: &File, buf: &[u8], offset: u64) -> io::Result<()> {
     std::os::unix::fs::FileExt::write_all_at(f, buf, offset)
 }
 
-/// Reads a chunk from the folder's current files by hash, verifying it. Used to serve peers and to
-/// reuse local data in downloads.
-pub async fn read_local_chunk(inner: &Inner, folder: &FolderRt, hash: &[u8; 32], len: u32) -> Option<Vec<u8>> {
+/// Reads a chunk from the folder's current files by hash, verifying it (index and disk: call it off
+/// the async workers). Used to serve peers and to reuse local data in downloads.
+pub fn read_local_chunk_now(inner: &Inner, folder: &FolderRt, hash: &[u8; 32], len: u32) -> Option<Vec<u8>> {
     let locations = inner.db.find_chunk(&folder.row.folder_id, hash).ok()?;
-    let root = folder.root.clone();
-    let hash = *hash;
-    tokio::task::spawn_blocking(move || {
-        for (path, offset, l) in locations {
-            if l != len {
-                continue;
-            }
-            let Ok(full) = pathsafe::to_local(&root, &path) else {
-                continue;
-            };
-            let Ok(f) = File::open(&full) else { continue };
-            let mut buf = vec![0u8; len as usize];
-            if read_exact_at(&f, &mut buf, offset).is_ok() && hash_bytes(&buf) == hash {
-                return Some(buf);
-            }
+    for (path, offset, l) in locations {
+        if l != len {
+            continue;
         }
-        None
-    })
-    .await
-    .ok()
-    .flatten()
+        let Ok(full) = pathsafe::to_local(&folder.root, &path) else {
+            continue;
+        };
+        let Ok(f) = File::open(&full) else { continue };
+        let mut buf = vec![0u8; len as usize];
+        if read_exact_at(&f, &mut buf, offset).is_ok() && hash_bytes(&buf) == *hash {
+            return Some(buf);
+        }
+    }
+    None
+}
+
+/// Runs the puller's index and file system work in place, with the async worker handing its other
+/// tasks to another thread meanwhile (`tokio::task::block_in_place`; the daemon's runtime has
+/// several workers). Work that answers requests goes to the blocking pool instead (`node::blocking`).
+fn off_worker<T>(f: impl FnOnce() -> T) -> T {
+    tokio::task::block_in_place(f)
 }
 
 /// One path that needs work.
@@ -149,18 +149,14 @@ struct Round {
 fn compute_needs(inner: &Inner, folder: &FolderRt) -> Result<Vec<Need>> {
     let started = Instant::now();
     let fid = &folder.row.folder_id;
-    let local: HashMap<String, FileRow> = inner
-        .db
-        .files(fid)?
-        .into_iter()
-        .map(|r| (r.entry.path.clone(), r))
-        .collect();
+    // Only the paths where a peer's version differs from the local one (`Db::need_candidates`).
+    let (local, remote) = inner.db.need_candidates(fid)?;
+    let remote_count = remote.len();
     let mut by_path: BTreeMap<String, Vec<(DeviceId, FileEntry)>> = BTreeMap::new();
-    let mut remote_count = 0usize;
-    for (dev, e) in inner.db.remote_entries(fid)? {
-        remote_count += 1;
+    for (dev, e) in remote {
         by_path.entry(e.path.clone()).or_default().push((dev, e));
     }
+    let paths = by_path.len();
     let mut needs = Vec::new();
     for (path, candidates) in by_path {
         let l = local.get(&path).map(|r| &r.entry);
@@ -191,7 +187,7 @@ fn compute_needs(inner: &Inner, folder: &FolderRt) -> Result<Vec<Need>> {
     });
     debug!(
         folder = %fid,
-        local = local.len(),
+        paths,
         remote = remote_count,
         needs = needs.len(),
         ms = started.elapsed().as_millis() as u64,
@@ -199,6 +195,10 @@ fn compute_needs(inner: &Inner, folder: &FolderRt) -> Result<Vec<Need>> {
     );
     Ok(needs)
 }
+
+/// Needs handled at once in a pull round: their downloads run side by side, and their index and file
+/// steps take the folder lock one at a time. Before, a round handled one need after another.
+pub const PARALLEL_NEEDS: usize = 8;
 
 /// Runs for the life of the folder.
 pub async fn puller_loop(inner: Arc<Inner>, folder: Arc<FolderRt>) {
@@ -212,14 +212,20 @@ pub async fn puller_loop(inner: Arc<Inner>, folder: Arc<FolderRt>) {
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
         for _round in 0..50 {
-            let needs = match compute_needs(&inner, &folder) {
+            let f = folder.clone();
+            let needs = match blocking(&inner, move |i| {
+                let needs = compute_needs(i, &f)?;
+                cleanup_stale_transfers(i, &f, &needs);
+                Ok(needs)
+            })
+            .await
+            {
                 Ok(n) => n,
                 Err(e) => {
                     warn!(folder = %folder.row.folder_id, "computing needs: {e:#}");
                     break;
                 }
             };
-            cleanup_stale_transfers(&inner, &folder, &needs);
             let wanted: HashMap<String, (bool, u64)> = needs
                 .iter()
                 .map(|n| (n.remote.path.clone(), (n.remote.deleted, n.remote.size)))
@@ -230,65 +236,29 @@ pub async fn puller_loop(inner: Arc<Inner>, folder: Arc<FolderRt>) {
                 .expect("blocked lock")
                 .retain(|p, _| wanted.contains_key(p));
             set_need_counts(&folder, &wanted, &HashSet::new());
-            let round = Round {
+            let round = Arc::new(Round {
                 deletions: needs
                     .iter()
                     .filter(|n| n.remote.deleted)
                     .map(|n| (n.remote.path.clone(), n.clone()))
                     .collect(),
-            };
-            let mut progressed = false;
-            // Paths handled without an error in this round, and those that changed the index.
-            let mut looked_at = HashSet::new();
-            let mut changed = HashSet::new();
+            });
+            let mut tally = Tally::default();
             let round_started = Instant::now();
             let round_needs = needs.len();
-            for need in needs {
-                if inner.is_shutting_down() {
+            // Files to fetch first, several at a time; deletions after all of them, one at a time (a
+            // rename's new name reuses the old file's chunks before the old file is deleted).
+            let (fetches, deletions): (Vec<Need>, Vec<Need>) = needs.into_iter().partition(|n| !n.remote.deleted);
+            for (batch, at_once) in [(fetches, PARALLEL_NEEDS), (deletions, 1)] {
+                if !run_needs(&inner, &folder, &round, batch, at_once, &mut backoff, &mut tally).await {
                     return;
                 }
-                let path = need.remote.path.clone();
-                if backoff.get(&path).is_some_and(|(until, _)| *until > Instant::now()) {
-                    continue;
-                }
-                match process(&inner, &folder, need, &round).await {
-                    Ok(step) => {
-                        backoff.remove(&path);
-                        let mut blocked = folder.blocked.lock().expect("blocked lock");
-                        match step {
-                            Step::Blocked(why) => {
-                                blocked.insert(path, why);
-                                continue;
-                            }
-                            Step::Changed => {
-                                progressed = true;
-                                changed.insert(path.clone());
-                            }
-                            Step::Unchanged => {}
-                        }
-                        blocked.remove(&path);
-                        looked_at.insert(path);
-                    }
-                    Err(e) => {
-                        let failures = backoff.get(&path).map(|b| b.1).unwrap_or(0) + 1;
-                        let delay = Duration::from_secs((1u64 << failures.min(6)).min(60));
-                        backoff.insert(path.clone(), (Instant::now() + delay, failures));
-                        debug!(folder = %folder.row.folder_id, %path, "will retry in {delay:?}: {e:#}");
-                        if e.downcast_ref::<pathsafe::PathError>() == Some(&pathsafe::PathError::Link) {
-                            // Nothing is written through a link: the file is listed as blocked, not
-                            // as one still being received.
-                            folder
-                                .blocked
-                                .lock()
-                                .expect("blocked lock")
-                                .insert(path.clone(), format!("{e}"));
-                        }
-                        *folder.last_error.lock().expect("error lock") = Some(format!("{path}: {e:#}"));
-                    }
-                }
             }
-            set_need_counts(&folder, &wanted, &changed);
-            if let Err(e) = close_case_conflicts(&inner, &folder, &wanted, &looked_at) {
+            set_need_counts(&folder, &wanted, &tally.changed);
+            let progressed = tally.progressed;
+            let f = folder.clone();
+            let closed = blocking(&inner, move |i| close_case_conflicts(i, &f, &wanted, &tally.looked_at)).await;
+            if let Err(e) = closed {
                 warn!(folder = %folder.row.folder_id, "closing name conflicts: {e:#}");
             }
             if round_needs > 0 {
@@ -302,6 +272,146 @@ pub async fn puller_loop(inner: Arc<Inner>, folder: Arc<FolderRt>) {
             if !progressed {
                 break;
             }
+        }
+    }
+}
+
+/// What a round's needs did.
+#[derive(Default)]
+struct Tally {
+    progressed: bool,
+    /// Paths handled without an error...
+    looked_at: HashSet<String>,
+    /// ...and those of them that changed the index.
+    changed: HashSet<String>,
+}
+
+/// What two needs handled at once may not share: a name, ignoring letter case (a file system may treat
+/// the two as one), and content (a transfer's partial file and record belong to its hash).
+fn busy_keys(need: &Need) -> Vec<String> {
+    let mut keys = vec![format!("name:{}", need.remote.path.to_lowercase())];
+    if let Some(h) = need.remote.hash {
+        keys.push(format!("hash:{}", hex(&h)));
+    }
+    keys
+}
+
+/// Handles `needs`, at most `at_once` at a time. False when the device is shutting down.
+async fn run_needs(
+    inner: &Arc<Inner>,
+    folder: &Arc<FolderRt>,
+    round: &Arc<Round>,
+    needs: Vec<Need>,
+    at_once: usize,
+    backoff: &mut HashMap<String, (Instant, u32)>,
+    tally: &mut Tally,
+) -> bool {
+    let mut queue: VecDeque<Need> = needs.into();
+    // Needs waiting for one with the same name or content to finish, by key.
+    let mut parked: HashMap<String, VecDeque<Need>> = HashMap::new();
+    let mut busy: HashSet<String> = HashSet::new();
+    let mut running: JoinSet<(String, Result<Step>)> = JoinSet::new();
+    let mut keys_of: HashMap<tokio::task::Id, Vec<String>> = HashMap::new();
+    loop {
+        while running.len() < at_once {
+            let Some(need) = queue.pop_front() else { break };
+            let path = need.remote.path.clone();
+            if backoff.get(&path).is_some_and(|(until, _)| *until > Instant::now()) {
+                continue;
+            }
+            let keys = busy_keys(&need);
+            if let Some(k) = keys.iter().find(|k| busy.contains(*k)) {
+                parked.entry(k.clone()).or_default().push_back(need);
+                continue;
+            }
+            busy.extend(keys.iter().cloned());
+            let (inner, folder, round) = (inner.clone(), folder.clone(), round.clone());
+            let task = running.spawn(async move {
+                let step = process(&inner, &folder, need, &round).await;
+                (path, step)
+            });
+            keys_of.insert(task.id(), keys);
+        }
+        if running.is_empty() {
+            if parked.is_empty() {
+                return true;
+            }
+            // Nothing runs, so nothing is busy: what waited may start.
+            queue.extend(parked.drain().flat_map(|(_, q)| q));
+            continue;
+        }
+        let Some(joined) = running.join_next_with_id().await else {
+            return true;
+        };
+        let (id, outcome) = match joined {
+            Ok((id, out)) => (id, Some(out)),
+            Err(e) => {
+                warn!(folder = %folder.row.folder_id, "a pull task failed: {e}");
+                (e.id(), None)
+            }
+        };
+        for k in keys_of.remove(&id).unwrap_or_default() {
+            busy.remove(&k);
+            if let Some(q) = parked.get_mut(&k) {
+                if let Some(n) = q.pop_front() {
+                    queue.push_front(n);
+                }
+                if q.is_empty() {
+                    parked.remove(&k);
+                }
+            }
+        }
+        if inner.is_shutting_down() {
+            running.abort_all();
+            return false;
+        }
+        if let Some((path, step)) = outcome {
+            note_step(folder, backoff, tally, path, step);
+        }
+    }
+}
+
+/// Records what handling one need did.
+fn note_step(
+    folder: &FolderRt,
+    backoff: &mut HashMap<String, (Instant, u32)>,
+    tally: &mut Tally,
+    path: String,
+    step: Result<Step>,
+) {
+    match step {
+        Ok(step) => {
+            backoff.remove(&path);
+            let mut blocked = folder.blocked.lock().expect("blocked lock");
+            match step {
+                Step::Blocked(why) => {
+                    blocked.insert(path, why);
+                    return;
+                }
+                Step::Changed => {
+                    tally.progressed = true;
+                    tally.changed.insert(path.clone());
+                }
+                Step::Unchanged => {}
+            }
+            blocked.remove(&path);
+            tally.looked_at.insert(path);
+        }
+        Err(e) => {
+            let failures = backoff.get(&path).map(|b| b.1).unwrap_or(0) + 1;
+            let delay = Duration::from_secs((1u64 << failures.min(6)).min(60));
+            backoff.insert(path.clone(), (Instant::now() + delay, failures));
+            debug!(folder = %folder.row.folder_id, %path, "will retry in {delay:?}: {e:#}");
+            if e.downcast_ref::<pathsafe::PathError>() == Some(&pathsafe::PathError::Link) {
+                // Nothing is written through a link: the file is listed as blocked, not as one still
+                // being received.
+                folder
+                    .blocked
+                    .lock()
+                    .expect("blocked lock")
+                    .insert(path.clone(), format!("{e}"));
+            }
+            *folder.last_error.lock().expect("error lock") = Some(format!("{path}: {e:#}"));
         }
     }
 }
@@ -432,32 +542,50 @@ fn side(e: &FileEntry) -> Side {
 async fn process(inner: &Arc<Inner>, folder: &Arc<FolderRt>, need: Need, round: &Round) -> Result<Step> {
     let fid = folder.row.folder_id.clone();
     let path = need.remote.path.clone();
-    // The pull loop puts the path in front of the error.
-    let full = local_path(folder, &path)?;
-    let local = {
-        let _g = folder.lock.lock().await;
+    /// What the index and the disk say before anything is done.
+    enum Seen {
+        Clash(CaseClash),
+        Differs,
+        Agrees(Option<FileRow>),
+    }
+    let guard = folder.lock.lock().await;
+    let (full, seen) = off_worker(|| -> Result<(PathBuf, Seen)> {
+        // The pull loop puts the path in front of the error.
+        let full = local_path(folder, &path)?;
         let local = inner.db.file(&fid, &path)?;
         let live_here = local.as_ref().is_some_and(|l| !l.entry.deleted);
         if !need.remote.deleted
             && !live_here
             && let Some(clash) = pathsafe::case_clash(&folder.root, &path)
         {
-            drop(_g);
+            return Ok((full, Seen::Clash(clash)));
+        }
+        let seen = if disk_matches(folder, &path, &full, local.as_ref())? {
+            Seen::Agrees(local)
+        } else {
+            Seen::Differs
+        };
+        Ok((full, seen))
+    })?;
+    let local = match seen {
+        Seen::Clash(clash) => {
+            drop(guard);
             return handle_clash(inner, folder, need, clash, round).await;
         }
-        if !disk_matches(folder, &path, &full, local.as_ref())? {
-            // The disk changed since the last scan: index it first, then decide again. A rescan that
-            // finds nothing new would only be repeated (it was, up to 50 times every 5 seconds, for a
-            // name that differed only in case): the need waits for its retry delay instead, with the
-            // reason shown on the folder.
-            let outcome = scan_locked(inner, folder).await?;
+        Seen::Differs => {
+            // The disk changed since the last scan: index this path first, then decide again. A scan
+            // that finds nothing new would only be repeated (it was, up to 50 times every 5 seconds,
+            // for a name that differed only in case): the need waits for its retry delay instead, with
+            // the reason shown on the folder.
+            let outcome = scan_paths_locked(inner, folder, BTreeSet::from([path.clone()])).await?;
             if outcome.changes.is_empty() && outcome.touched == 0 {
                 bail!("the file on disk does not match the index and a rescan found nothing new");
             }
             return Ok(Step::Changed);
         }
-        local
+        Seen::Agrees(local) => local,
     };
+    drop(guard);
     let order = match &local {
         None => Order::Newer,
         Some(l) => need.remote.version.compare(&l.entry.version),
@@ -495,18 +623,21 @@ async fn handle_clash(
     let fid = folder.row.folder_id.clone();
     let r = &need.remote;
     let file_level = clash.is_file(&r.path);
-    if file_level
-        && let Some(deletion) = round.deletions.get(&clash.on_disk)
-        && let Some(old) = inner.db.file(&fid, &clash.on_disk)?.filter(|f| !f.entry.deleted)
-        && deletion.remote.version.compare(&old.entry.version) == Order::Newer
-    {
-        return case_rename(inner, folder, &need, old, deletion).await;
+    if file_level && let Some(deletion) = round.deletions.get(&clash.on_disk) {
+        let old = off_worker(|| inner.db.file(&fid, &clash.on_disk))?.filter(|f| !f.entry.deleted);
+        if let Some(old) = old
+            && deletion.remote.version.compare(&old.entry.version) == Order::Newer
+        {
+            return case_rename(inner, folder, &need, old, deletion).await;
+        }
     }
     let here = local_spelling(&clash, &r.path);
-    let conflict = match inner.db.open_conflict(&fid, &r.path)? {
-        Some(c) => c,
-        None => record_case_conflict(inner, &fid, r, &here)?,
-    };
+    let conflict = off_worker(|| -> Result<db::ConflictRow> {
+        match inner.db.open_conflict(&fid, &r.path)? {
+            Some(c) => Ok(c),
+            None => record_case_conflict(inner, &fid, r, &here),
+        }
+    })?;
     match conflict.choice.as_deref() {
         Some("keep-copy") if file_level => case_take_theirs(inner, folder, &need, &conflict).await,
         Some("keep-both") => case_keep_both(inner, folder, &need, &conflict, &here, file_level).await,
@@ -600,66 +731,68 @@ async fn case_rename(
         Some(download(inner, folder, r, &need.sources).await?)
     };
     let _g = folder.lock.lock().await;
-    if inner.db.file(&fid, &old_rel)?.as_ref() != Some(&old) || !disk_matches(folder, &old_rel, &old_full, Some(&old))?
-    {
-        return Ok(Step::Unchanged);
-    }
-    let stat = match &fetched {
-        None => {
-            fs::rename(&old_full, &new_full).with_context(|| format!("renaming {old_rel} to {}", r.path))?;
-            set_modified(&new_full, r.modified_ms)?;
-            scan::stat(&new_full)?
-        }
-        Some(f) => {
-            fs::remove_file(&old_full).with_context(|| format!("replacing {old_rel}"))?;
-            finalize(&f.temp, &new_full, r.modified_ms)?
-        }
-    };
-    let (dev_id, dev_name) = source_label(inner, need, fetched.as_ref().and_then(|f| f.source.as_ref()));
-    let maker = inner.label(r.modified_by);
-    let (sent, reused, resumed) = fetched
-        .as_ref()
-        .map(|f| (f.fetched, f.reused, f.resumed))
-        .unwrap_or((0, r.size, 0));
-    let now = now_ms();
-    inner.db.write(|tx| {
-        db::put_file(tx, &fid, r, Some(stat))?;
-        db::put_file(tx, &fid, &deletion.remote, None)?;
-        if fetched.is_some()
-            && let Some(h) = r.hash
+    off_worker(|| -> Result<Step> {
+        if inner.db.file(&fid, &old_rel)?.as_ref() != Some(&old)
+            || !disk_matches(folder, &old_rel, &old_full, Some(&old))?
         {
-            db::finish_transfer(tx, &fid, &h)?;
+            return Ok(Step::Unchanged);
         }
-        db::insert_history(
-            tx,
-            &HistoryEvent {
-                at_ms: now,
-                kind: "remote-create".into(),
-                folder: Some(fid.clone()),
-                path: Some(r.path.clone()),
-                device_id: dev_id,
-                device_name: Some(dev_name.clone()),
-                bytes_fetched: Some(sent),
-                bytes_reused: Some(reused),
-                bytes_resumed: Some(resumed),
-                detail: Some(format!(
-                    "renamed from {old_rel} (only the letter case changed); {} transferred{}",
-                    format_bytes(sent),
-                    if maker != dev_name {
-                        format!("; changed on {maker}")
-                    } else {
-                        String::new()
-                    }
-                )),
-                ..Default::default()
-            },
-        )?;
-        Ok(())
-    })?;
-    drop(_g);
-    info!(folder = %fid, from = %old_rel, to = %r.path, fetched = sent, "applied a rename that only changes case");
-    notify_changed(inner, folder);
-    Ok(Step::Changed)
+        let stat = match &fetched {
+            None => {
+                fs::rename(&old_full, &new_full).with_context(|| format!("renaming {old_rel} to {}", r.path))?;
+                set_modified(&new_full, r.modified_ms)?;
+                scan::stat(&new_full)?
+            }
+            Some(f) => {
+                fs::remove_file(&old_full).with_context(|| format!("replacing {old_rel}"))?;
+                finalize(&f.temp, &new_full, r.modified_ms)?
+            }
+        };
+        let (dev_id, dev_name) = source_label(inner, need, fetched.as_ref().and_then(|f| f.source.as_ref()));
+        let maker = inner.label(r.modified_by);
+        let (sent, reused, resumed) = fetched
+            .as_ref()
+            .map(|f| (f.fetched, f.reused, f.resumed))
+            .unwrap_or((0, r.size, 0));
+        let now = now_ms();
+        inner.db.write(|tx| {
+            db::put_file(tx, &fid, r, Some(stat))?;
+            db::put_file(tx, &fid, &deletion.remote, None)?;
+            if fetched.is_some()
+                && let Some(h) = r.hash
+            {
+                db::finish_transfer(tx, &fid, &h)?;
+            }
+            db::insert_history(
+                tx,
+                &HistoryEvent {
+                    at_ms: now,
+                    kind: "remote-create".into(),
+                    folder: Some(fid.clone()),
+                    path: Some(r.path.clone()),
+                    device_id: dev_id,
+                    device_name: Some(dev_name.clone()),
+                    bytes_fetched: Some(sent),
+                    bytes_reused: Some(reused),
+                    bytes_resumed: Some(resumed),
+                    detail: Some(format!(
+                        "renamed from {old_rel} (only the letter case changed); {} transferred{}",
+                        format_bytes(sent),
+                        if maker != dev_name {
+                            format!("; changed on {maker}")
+                        } else {
+                            String::new()
+                        }
+                    )),
+                    ..Default::default()
+                },
+            )?;
+            Ok(())
+        })?;
+        info!(folder = %fid, from = %old_rel, to = %r.path, fetched = sent, "applied a rename that only changes case");
+        notify_changed(inner, folder);
+        Ok(Step::Changed)
+    })
 }
 
 /// The person chose the other device's name (`keep-copy` on a name conflict): the file here is
@@ -676,59 +809,60 @@ async fn case_take_theirs(
     let new_full = local_path(folder, &r.path)?;
     let fetched = download(inner, folder, r, &need.sources).await?;
     let _g = folder.lock.lock().await;
-    let Some(old) = inner.db.file(&fid, &c.path)?.filter(|f| !f.entry.deleted) else {
-        return Ok(Step::Unchanged);
-    };
-    if !disk_matches(folder, &c.path, &old_full, Some(&old))? {
-        return Ok(Step::Unchanged);
-    }
-    // Moved aside first, so that a failure can put it back.
-    let aside = folder
-        .root
-        .join(TEMP_DIR)
-        .join(format!("{}.aside", hex(&crate::util::random_bytes::<8>())));
-    fs::rename(&old_full, &aside).with_context(|| format!("moving {} aside", c.path))?;
-    let stat = match finalize(&fetched.temp, &new_full, r.modified_ms) {
-        Ok(s) => s,
-        Err(e) => {
-            let _ = fs::rename(&aside, &old_full);
-            return Err(e.into());
+    off_worker(|| -> Result<Step> {
+        let Some(old) = inner.db.file(&fid, &c.path)?.filter(|f| !f.entry.deleted) else {
+            return Ok(Step::Unchanged);
+        };
+        if !disk_matches(folder, &c.path, &old_full, Some(&old))? {
+            return Ok(Step::Unchanged);
         }
-    };
-    let _ = fs::remove_file(&aside);
-    let gone = tombstone(inner, &old.entry.path, &old.entry.version);
-    let now = now_ms();
-    let text = format!(
-        "replaced {} with {} from {}; {} is deleted on every device",
-        c.path, r.path, c.copy_by, c.path
-    );
-    let hash = r.hash.context("a deletion has no content")?;
-    inner.db.write(|tx| {
-        db::put_file(tx, &fid, r, Some(stat))?;
-        db::put_file(tx, &fid, &gone, None)?;
-        db::finish_transfer(tx, &fid, &hash)?;
-        db::resolve_conflict(tx, c.id, &text, now)?;
-        db::insert_history(
-            tx,
-            &HistoryEvent {
-                at_ms: now,
-                kind: "conflict-resolved".into(),
-                folder: Some(fid.clone()),
-                path: Some(r.path.clone()),
-                device_id: Some(inner.device_id.to_string()),
-                device_name: Some(inner.name.clone()),
-                bytes_fetched: Some(fetched.fetched),
-                bytes_reused: Some(fetched.reused),
-                bytes_resumed: Some(fetched.resumed),
-                detail: Some(text.clone()),
-                ..Default::default()
-            },
-        )?;
-        Ok(())
-    })?;
-    drop(_g);
-    notify_changed(inner, folder);
-    Ok(Step::Changed)
+        // Moved aside first, so that a failure can put it back.
+        let aside = folder
+            .root
+            .join(TEMP_DIR)
+            .join(format!("{}.aside", hex(&crate::util::random_bytes::<8>())));
+        fs::rename(&old_full, &aside).with_context(|| format!("moving {} aside", c.path))?;
+        let stat = match finalize(&fetched.temp, &new_full, r.modified_ms) {
+            Ok(s) => s,
+            Err(e) => {
+                let _ = fs::rename(&aside, &old_full);
+                return Err(e.into());
+            }
+        };
+        let _ = fs::remove_file(&aside);
+        let gone = tombstone(inner, &old.entry.path, &old.entry.version);
+        let now = now_ms();
+        let text = format!(
+            "replaced {} with {} from {}; {} is deleted on every device",
+            c.path, r.path, c.copy_by, c.path
+        );
+        let hash = r.hash.context("a deletion has no content")?;
+        inner.db.write(|tx| {
+            db::put_file(tx, &fid, r, Some(stat))?;
+            db::put_file(tx, &fid, &gone, None)?;
+            db::finish_transfer(tx, &fid, &hash)?;
+            db::resolve_conflict(tx, c.id, &text, now)?;
+            db::insert_history(
+                tx,
+                &HistoryEvent {
+                    at_ms: now,
+                    kind: "conflict-resolved".into(),
+                    folder: Some(fid.clone()),
+                    path: Some(r.path.clone()),
+                    device_id: Some(inner.device_id.to_string()),
+                    device_name: Some(inner.name.clone()),
+                    bytes_fetched: Some(fetched.fetched),
+                    bytes_reused: Some(fetched.reused),
+                    bytes_resumed: Some(fetched.resumed),
+                    detail: Some(text.clone()),
+                    ..Default::default()
+                },
+            )?;
+            Ok(())
+        })?;
+        notify_changed(inner, folder);
+        Ok(Step::Changed)
+    })
 }
 
 /// The person chose to keep both: the other device's file is kept here under a name that does not
@@ -746,61 +880,62 @@ async fn case_keep_both(
     let r = &need.remote;
     let fetched = download(inner, folder, r, &need.sources).await?;
     let _g = folder.lock.lock().await;
-    let free = |rel: &str| {
-        pathsafe::to_local(&folder.root, rel)
-            .map(|p| free_here(folder, rel, &p))
-            .unwrap_or(false)
-    };
-    let target = if !file_level && free(here) {
-        here.to_string()
-    } else {
-        let base = if file_level { r.path.as_str() } else { here };
-        free_copy_name(folder, &conflict::case_copy_name(base, r.modified_by))
-    };
-    let target_full = local_path(folder, &target).map_err(|e| anyhow!("{target}: {e}"))?;
-    if !free_here(folder, &target, &target_full) {
-        return Ok(Step::Unchanged);
-    }
-    let stat = finalize(&fetched.temp, &target_full, r.modified_ms)?;
-    let kept = new_local_entry(inner, &fid, &target, r)?;
-    let merged = inner
-        .db
-        .remote_versions(&fid, &r.path)?
-        .iter()
-        .fold(VersionVector::new(), |a, v| a.merge(v));
-    let gone = tombstone(inner, &r.path, &merged);
-    let now = now_ms();
-    let text = format!(
-        "kept both: {} from {} is now {target}, next to {}",
-        r.path, c.copy_by, c.path
-    );
-    let hash = r.hash.context("a deletion has no content")?;
-    inner.db.write(|tx| {
-        db::put_file(tx, &fid, &kept, Some(stat))?;
-        db::put_file(tx, &fid, &gone, None)?;
-        db::finish_transfer(tx, &fid, &hash)?;
-        db::resolve_conflict(tx, c.id, &text, now)?;
-        db::insert_history(
-            tx,
-            &HistoryEvent {
-                at_ms: now,
-                kind: "conflict-resolved".into(),
-                folder: Some(fid.clone()),
-                path: Some(target.clone()),
-                device_id: Some(inner.device_id.to_string()),
-                device_name: Some(inner.name.clone()),
-                bytes_fetched: Some(fetched.fetched),
-                bytes_reused: Some(fetched.reused),
-                bytes_resumed: Some(fetched.resumed),
-                detail: Some(text.clone()),
-                ..Default::default()
-            },
-        )?;
-        Ok(())
-    })?;
-    drop(_g);
-    notify_changed(inner, folder);
-    Ok(Step::Changed)
+    off_worker(|| -> Result<Step> {
+        let free = |rel: &str| {
+            pathsafe::to_local(&folder.root, rel)
+                .map(|p| free_here(folder, rel, &p))
+                .unwrap_or(false)
+        };
+        let target = if !file_level && free(here) {
+            here.to_string()
+        } else {
+            let base = if file_level { r.path.as_str() } else { here };
+            free_copy_name(folder, &conflict::case_copy_name(base, r.modified_by))
+        };
+        let target_full = local_path(folder, &target).map_err(|e| anyhow!("{target}: {e}"))?;
+        if !free_here(folder, &target, &target_full) {
+            return Ok(Step::Unchanged);
+        }
+        let stat = finalize(&fetched.temp, &target_full, r.modified_ms)?;
+        let kept = new_local_entry(inner, &fid, &target, r)?;
+        let merged = inner
+            .db
+            .remote_versions(&fid, &r.path)?
+            .iter()
+            .fold(VersionVector::new(), |a, v| a.merge(v));
+        let gone = tombstone(inner, &r.path, &merged);
+        let now = now_ms();
+        let text = format!(
+            "kept both: {} from {} is now {target}, next to {}",
+            r.path, c.copy_by, c.path
+        );
+        let hash = r.hash.context("a deletion has no content")?;
+        inner.db.write(|tx| {
+            db::put_file(tx, &fid, &kept, Some(stat))?;
+            db::put_file(tx, &fid, &gone, None)?;
+            db::finish_transfer(tx, &fid, &hash)?;
+            db::resolve_conflict(tx, c.id, &text, now)?;
+            db::insert_history(
+                tx,
+                &HistoryEvent {
+                    at_ms: now,
+                    kind: "conflict-resolved".into(),
+                    folder: Some(fid.clone()),
+                    path: Some(target.clone()),
+                    device_id: Some(inner.device_id.to_string()),
+                    device_name: Some(inner.name.clone()),
+                    bytes_fetched: Some(fetched.fetched),
+                    bytes_reused: Some(fetched.reused),
+                    bytes_resumed: Some(fetched.resumed),
+                    detail: Some(text.clone()),
+                    ..Default::default()
+                },
+            )?;
+            Ok(())
+        })?;
+        notify_changed(inner, folder);
+        Ok(Step::Changed)
+    })
 }
 
 fn source_label(inner: &Inner, need: &Need, fetched_from: Option<&DeviceId>) -> (Option<String>, String) {
@@ -829,93 +964,96 @@ async fn apply(
     let had_file = local.as_ref().is_some_and(|l| !l.entry.deleted);
     if entry.deleted {
         let _g = folder.lock.lock().await;
-        if !disk_matches(folder, &entry.path, full, local.as_ref())? {
-            return Ok(false);
-        }
-        if had_file {
-            match fs::remove_file(full) {
-                Ok(()) => {}
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                Err(e) => return Err(e).with_context(|| format!("deleting {}", full.display())),
+        return off_worker(|| -> Result<bool> {
+            if !disk_matches(folder, &entry.path, full, local.as_ref())? {
+                return Ok(false);
             }
-            prune_empty_dirs(&folder.root, full);
-        }
-        let now = now_ms();
-        let (dev_id, _) = source_label(inner, need, need.sources.first());
-        let maker = inner.label(entry.modified_by);
-        inner.db.write(|tx| {
-            db::put_file(tx, &fid, &entry, None)?;
-            db::resolve_conflicts(tx, &fid, &entry.path, &format!("conflict copy deleted on {maker}"), now)?;
             if had_file {
-                db::insert_history(
-                    tx,
-                    &HistoryEvent {
-                        at_ms: now,
-                        kind: "remote-delete".into(),
-                        folder: Some(fid.clone()),
-                        path: Some(entry.path.clone()),
-                        device_id: dev_id,
-                        device_name: Some(maker.clone()),
-                        detail: Some(format!("deleted on {maker}")),
-                        ..Default::default()
-                    },
-                )?;
+                match fs::remove_file(full) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(e).with_context(|| format!("deleting {}", full.display())),
+                }
+                prune_empty_dirs(&folder.root, full);
             }
-            Ok(())
-        })?;
-        drop(_g);
-        notify_changed(inner, folder);
-        return Ok(true);
+            let now = now_ms();
+            let (dev_id, _) = source_label(inner, need, need.sources.first());
+            let maker = inner.label(entry.modified_by);
+            inner.db.write(|tx| {
+                db::put_file(tx, &fid, &entry, None)?;
+                db::resolve_conflicts(tx, &fid, &entry.path, &format!("conflict copy deleted on {maker}"), now)?;
+                if had_file {
+                    db::insert_history(
+                        tx,
+                        &HistoryEvent {
+                            at_ms: now,
+                            kind: "remote-delete".into(),
+                            folder: Some(fid.clone()),
+                            path: Some(entry.path.clone()),
+                            device_id: dev_id,
+                            device_name: Some(maker.clone()),
+                            detail: Some(format!("deleted on {maker}")),
+                            ..Default::default()
+                        },
+                    )?;
+                }
+                Ok(())
+            })?;
+            notify_changed(inner, folder);
+            Ok(true)
+        });
     }
 
     let fetched = download(inner, folder, &entry, &need.sources).await?;
     let _g = folder.lock.lock().await;
-    if !disk_matches(folder, &entry.path, full, local.as_ref())? || (!had_file && !free_here(folder, &entry.path, full))
-    {
-        // Changed locally during the download, or a name that clashes appeared: keep the partial
-        // transfer and decide again.
-        return Ok(false);
-    }
-    let local_stat = finalize(&fetched.temp, full, entry.modified_ms)?;
-    let now = now_ms();
-    let maker = inner.label(entry.modified_by);
-    let (dev_id, dev_name) = source_label(inner, need, fetched.source.as_ref());
-    let hash = entry.hash.expect("not a deletion");
-    inner.db.write(|tx| {
-        db::put_file(tx, &fid, &entry, Some(local_stat))?;
-        db::finish_transfer(tx, &fid, &hash)?;
-        db::insert_history(
-            tx,
-            &HistoryEvent {
-                at_ms: now,
-                kind: if had_file {
-                    "remote-modify".into()
-                } else {
-                    "remote-create".into()
+    off_worker(|| -> Result<bool> {
+        if !disk_matches(folder, &entry.path, full, local.as_ref())?
+            || (!had_file && !free_here(folder, &entry.path, full))
+        {
+            // Changed locally during the download, or a name that clashes appeared: keep the partial
+            // transfer and decide again.
+            return Ok(false);
+        }
+        let local_stat = finalize(&fetched.temp, full, entry.modified_ms)?;
+        let now = now_ms();
+        let maker = inner.label(entry.modified_by);
+        let (dev_id, dev_name) = source_label(inner, need, fetched.source.as_ref());
+        let hash = entry.hash.expect("not a deletion");
+        inner.db.write(|tx| {
+            db::put_file(tx, &fid, &entry, Some(local_stat))?;
+            db::finish_transfer(tx, &fid, &hash)?;
+            db::insert_history(
+                tx,
+                &HistoryEvent {
+                    at_ms: now,
+                    kind: if had_file {
+                        "remote-modify".into()
+                    } else {
+                        "remote-create".into()
+                    },
+                    folder: Some(fid.clone()),
+                    path: Some(entry.path.clone()),
+                    device_id: dev_id,
+                    device_name: Some(dev_name.clone()),
+                    bytes_fetched: Some(fetched.fetched),
+                    bytes_reused: Some(fetched.reused),
+                    bytes_resumed: Some(fetched.resumed),
+                    detail: Some(transfer_detail(&maker, &dev_name, entry.size, &fetched)),
+                    ..Default::default()
                 },
-                folder: Some(fid.clone()),
-                path: Some(entry.path.clone()),
-                device_id: dev_id,
-                device_name: Some(dev_name.clone()),
-                bytes_fetched: Some(fetched.fetched),
-                bytes_reused: Some(fetched.reused),
-                bytes_resumed: Some(fetched.resumed),
-                detail: Some(transfer_detail(&maker, &dev_name, entry.size, &fetched)),
-                ..Default::default()
-            },
-        )?;
-        Ok(())
-    })?;
-    drop(_g);
-    info!(folder = %fid, path = %entry.path, fetched = fetched.fetched, reused = fetched.reused, resumed = fetched.resumed, "applied remote version");
-    if !had_file
-        && conflict::is_copy(&entry.path)
-        && let Err(e) = note_received_copy(inner, &fid, &entry)
-    {
-        warn!(folder = %fid, path = %entry.path, "listing a received conflict copy: {e:#}");
-    }
-    notify_changed(inner, folder);
-    Ok(true)
+            )?;
+            Ok(())
+        })?;
+        info!(folder = %fid, path = %entry.path, fetched = fetched.fetched, reused = fetched.reused, resumed = fetched.resumed, "applied remote version");
+        if !had_file
+            && conflict::is_copy(&entry.path)
+            && let Err(e) = note_received_copy(inner, &fid, &entry)
+        {
+            warn!(folder = %fid, path = %entry.path, "listing a received conflict copy: {e:#}");
+        }
+        notify_changed(inner, folder);
+        Ok(true)
+    })
 }
 
 /// A conflict copy made on another device: list the conflict here too, so every device shows it.
@@ -1027,56 +1165,60 @@ async fn resolve(inner: &Arc<Inner>, folder: &Arc<FolderRt>, full: &Path, local:
     match conflict::decide(&side(&l), &side(r)) {
         Outcome::Merge => {
             let _g = folder.lock.lock().await;
-            if !disk_matches(folder, &l.path, full, Some(&local))? {
-                return Ok(false);
-            }
-            let entry = FileEntry { version: merged, ..l };
-            inner
-                .db
-                .write(|tx| db::put_file(tx, &fid, &entry, if entry.deleted { None } else { local_stat }))?;
-            drop(_g);
-            notify_changed(inner, folder);
-            Ok(true)
+            off_worker(|| -> Result<bool> {
+                if !disk_matches(folder, &l.path, full, Some(&local))? {
+                    return Ok(false);
+                }
+                let entry = FileEntry { version: merged, ..l };
+                inner
+                    .db
+                    .write(|tx| db::put_file(tx, &fid, &entry, if entry.deleted { None } else { local_stat }))?;
+                notify_changed(inner, folder);
+                Ok(true)
+            })
         }
         Outcome::LocalWins { copy_remote: false } => {
             let _g = folder.lock.lock().await;
-            if !disk_matches(folder, &l.path, full, Some(&local))? {
-                return Ok(false);
-            }
-            let entry = FileEntry { version: merged, ..l };
-            let maker = inner.label(r.modified_by);
-            inner.db.write(|tx| {
-                db::put_file(tx, &fid, &entry, local_stat)?;
-                db::insert_history(
-                    tx,
-                    &HistoryEvent {
-                        at_ms: now_ms(),
-                        kind: "conflict-auto".into(),
-                        folder: Some(fid.clone()),
-                        path: Some(entry.path.clone()),
-                        device_name: Some(maker.clone()),
-                        detail: Some(format!(
-                            "kept the edit made here; the deletion on {maker} lost (an edit beats a deletion)"
-                        )),
-                        ..Default::default()
-                    },
-                )?;
-                Ok(())
-            })?;
-            drop(_g);
-            notify_changed(inner, folder);
-            Ok(true)
+            off_worker(|| -> Result<bool> {
+                if !disk_matches(folder, &l.path, full, Some(&local))? {
+                    return Ok(false);
+                }
+                let entry = FileEntry { version: merged, ..l };
+                let maker = inner.label(r.modified_by);
+                inner.db.write(|tx| {
+                    db::put_file(tx, &fid, &entry, local_stat)?;
+                    db::insert_history(
+                        tx,
+                        &HistoryEvent {
+                            at_ms: now_ms(),
+                            kind: "conflict-auto".into(),
+                            folder: Some(fid.clone()),
+                            path: Some(entry.path.clone()),
+                            device_name: Some(maker.clone()),
+                            detail: Some(format!(
+                                "kept the edit made here; the deletion on {maker} lost (an edit beats a deletion)"
+                            )),
+                            ..Default::default()
+                        },
+                    )?;
+                    Ok(())
+                })?;
+                notify_changed(inner, folder);
+                Ok(true)
+            })
         }
         Outcome::RemoteWins { copy_local: false } => {
             let applied = apply(inner, folder, full, Some(local), need, Some(merged)).await?;
             if applied {
-                inner.history(HistoryEvent {
-                    kind: "conflict-auto".into(),
-                    folder: Some(fid.clone()),
-                    path: Some(r.path.clone()),
-                    device_name: Some(inner.label(r.modified_by)),
-                    detail: Some("the edit from the other device beat the deletion made here".into()),
-                    ..Default::default()
+                off_worker(|| {
+                    inner.history(HistoryEvent {
+                        kind: "conflict-auto".into(),
+                        folder: Some(fid.clone()),
+                        path: Some(r.path.clone()),
+                        device_name: Some(inner.label(r.modified_by)),
+                        detail: Some("the edit from the other device beat the deletion made here".into()),
+                        ..Default::default()
+                    })
                 });
             }
             Ok(applied)
@@ -1085,73 +1227,75 @@ async fn resolve(inner: &Arc<Inner>, folder: &Arc<FolderRt>, full: &Path, local:
             // Keep ours under the name; the remote version becomes the conflict copy.
             let fetched = download(inner, folder, r, &need.sources).await?;
             let _g = folder.lock.lock().await;
-            if !disk_matches(folder, &l.path, full, Some(&local))? {
-                return Ok(false);
-            }
-            let copy_rel = free_copy_name(folder, &conflict::copy_name(&r.path, r.modified_ms, r.modified_by));
-            let copy_full = local_path(folder, &copy_rel).map_err(|e| anyhow!("{copy_rel}: {e}"))?;
-            let copy_stat = finalize(&fetched.temp, &copy_full, r.modified_ms)?;
-            let copy_entry = new_local_entry(inner, &fid, &copy_rel, r)?;
-            let entry = FileEntry {
-                version: merged,
-                ..l.clone()
-            };
-            record_conflict(
-                inner,
-                &fid,
-                &entry,
-                local_stat,
-                &copy_entry,
-                copy_stat,
-                r.hash,
-                (&l, r),
-                &fetched,
-            )?;
-            drop(_g);
-            notify_changed(inner, folder);
-            Ok(true)
+            off_worker(|| -> Result<bool> {
+                if !disk_matches(folder, &l.path, full, Some(&local))? {
+                    return Ok(false);
+                }
+                let copy_rel = free_copy_name(folder, &conflict::copy_name(&r.path, r.modified_ms, r.modified_by));
+                let copy_full = local_path(folder, &copy_rel).map_err(|e| anyhow!("{copy_rel}: {e}"))?;
+                let copy_stat = finalize(&fetched.temp, &copy_full, r.modified_ms)?;
+                let copy_entry = new_local_entry(inner, &fid, &copy_rel, r)?;
+                let entry = FileEntry {
+                    version: merged,
+                    ..l.clone()
+                };
+                record_conflict(
+                    inner,
+                    &fid,
+                    &entry,
+                    local_stat,
+                    &copy_entry,
+                    copy_stat,
+                    r.hash,
+                    (&l, r),
+                    &fetched,
+                )?;
+                notify_changed(inner, folder);
+                Ok(true)
+            })
         }
         Outcome::RemoteWins { copy_local: true } => {
             // The remote version takes the name; ours is renamed to the conflict copy.
             let fetched = download(inner, folder, r, &need.sources).await?;
             let _g = folder.lock.lock().await;
-            if !disk_matches(folder, &l.path, full, Some(&local))? {
-                return Ok(false);
-            }
-            let copy_rel = free_copy_name(folder, &conflict::copy_name(&l.path, l.modified_ms, l.modified_by));
-            let copy_full = local_path(folder, &copy_rel).map_err(|e| anyhow!("{copy_rel}: {e}"))?;
-            if let Some(parent) = copy_full.parent() {
-                fs::create_dir_all(parent)?;
-            }
-            fs::rename(full, &copy_full).with_context(|| format!("keeping {} as {copy_rel}", l.path))?;
-            let copy_stat = scan::stat(&copy_full)?;
-            let new_stat = match finalize(&fetched.temp, full, r.modified_ms) {
-                Ok(s) => s,
-                Err(e) => {
-                    // Put our version back under its name before giving up.
-                    let _ = fs::rename(&copy_full, full);
-                    return Err(e.into());
+            off_worker(|| -> Result<bool> {
+                if !disk_matches(folder, &l.path, full, Some(&local))? {
+                    return Ok(false);
                 }
-            };
-            let copy_entry = new_local_entry(inner, &fid, &copy_rel, &l)?;
-            let entry = FileEntry {
-                version: merged,
-                ..r.clone()
-            };
-            record_conflict(
-                inner,
-                &fid,
-                &entry,
-                Some(new_stat),
-                &copy_entry,
-                copy_stat,
-                r.hash,
-                (r, &l),
-                &fetched,
-            )?;
-            drop(_g);
-            notify_changed(inner, folder);
-            Ok(true)
+                let copy_rel = free_copy_name(folder, &conflict::copy_name(&l.path, l.modified_ms, l.modified_by));
+                let copy_full = local_path(folder, &copy_rel).map_err(|e| anyhow!("{copy_rel}: {e}"))?;
+                if let Some(parent) = copy_full.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                fs::rename(full, &copy_full).with_context(|| format!("keeping {} as {copy_rel}", l.path))?;
+                let copy_stat = scan::stat(&copy_full)?;
+                let new_stat = match finalize(&fetched.temp, full, r.modified_ms) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        // Put our version back under its name before giving up.
+                        let _ = fs::rename(&copy_full, full);
+                        return Err(e.into());
+                    }
+                };
+                let copy_entry = new_local_entry(inner, &fid, &copy_rel, &l)?;
+                let entry = FileEntry {
+                    version: merged,
+                    ..r.clone()
+                };
+                record_conflict(
+                    inner,
+                    &fid,
+                    &entry,
+                    Some(new_stat),
+                    &copy_entry,
+                    copy_stat,
+                    r.hash,
+                    (r, &l),
+                    &fetched,
+                )?;
+                notify_changed(inner, folder);
+                Ok(true)
+            })
         }
     }
 }
@@ -1311,34 +1455,42 @@ async fn fetch_from(
     Err(last)
 }
 
-/// Assembles `target` in the folder's transfer directory and verifies it.
-async fn download(
-    inner: &Arc<Inner>,
-    folder: &Arc<FolderRt>,
+/// What `prepare_download` found before any chunk is requested.
+struct Prepared {
+    file: Arc<File>,
+    /// Chunk positions still missing, by content.
+    groups: HashMap<[u8; 32], Vec<usize>>,
+    resumed: u64,
+    reused: u64,
+}
+
+/// Opens the partial file, verifies the chunks an earlier run acknowledged, and copies the chunks found
+/// in the partial file itself or in the folder's files. Blocking: index and disk.
+fn prepare_download(
+    inner: &Inner,
+    folder: &FolderRt,
     target: &FileEntry,
-    sources: &[DeviceId],
-) -> Result<Fetched> {
-    let fid = folder.row.folder_id.clone();
+    temp: &Path,
+    offsets: &[u64],
+    key: &(String, String),
+    conns: &[Arc<PeerConn>],
+) -> Result<Prepared> {
+    let fid = &folder.row.folder_id;
     let hash = target.hash.context("a deletion has no content")?;
-    fs::create_dir_all(folder.root.join(TEMP_DIR))?;
-    let temp = temp_path(folder, &hash);
     let n = target.chunks.len();
-    let acked = inner.db.open_transfer(&fid, &target.path, &hash, n as u32, now_ms())?;
+    fs::create_dir_all(folder.root.join(TEMP_DIR))?;
+    let acked = inner.db.open_transfer(fid, &target.path, &hash, n as u32, now_ms())?;
     let file = Arc::new(
         OpenOptions::new()
             .read(true)
             .write(true)
             .create(true)
             .truncate(false)
-            .open(&temp)?,
+            .open(temp)?,
     );
     if file.metadata()?.len() != target.size {
         file.set_len(target.size)?;
     }
-    let offsets = chunker::offsets(&target.chunks);
-    let mut done = vec![false; n];
-    let conns: Vec<Arc<PeerConn>> = sources.iter().filter_map(|d| inner.conn(d)).collect();
-    let key = (fid.clone(), target.path.clone());
     inner.transfers.lock().expect("transfers lock").insert(
         key.clone(),
         TransferProgress {
@@ -1354,15 +1506,12 @@ async fn download(
             started_ms: now_ms(),
         },
     );
-    let _progress = ProgressGuard {
-        inner,
-        key: key.clone(),
-    };
     let update = |f: &dyn Fn(&mut TransferProgress)| {
-        if let Some(p) = inner.transfers.lock().expect("transfers lock").get_mut(&key) {
+        if let Some(p) = inner.transfers.lock().expect("transfers lock").get_mut(key) {
             f(p);
         }
     };
+    let mut done = vec![false; n];
 
     // 1. Chunks acknowledged by an earlier run: verify them in the partial file.
     let mut resumed = 0u64;
@@ -1383,7 +1532,7 @@ async fn download(
         }
     }
     if !bad.is_empty() {
-        inner.db.unack_chunks(&fid, &hash, &bad)?;
+        inner.db.unack_chunks(fid, &hash, &bad)?;
     }
     if resumed > 0 {
         update(&|p| {
@@ -1430,7 +1579,7 @@ async fn download(
                     .filter(|_| hash_bytes(&buf) == h)
                     .map(|_| buf)
             }
-            None => read_local_chunk(inner, folder, &h, len).await,
+            None => read_local_chunk_now(inner, folder, &h, len),
         };
         if let Some(data) = data {
             for &i in &groups[&h] {
@@ -1443,20 +1592,136 @@ async fn download(
         }
     }
     if !acks.is_empty() {
-        let f = file.clone();
-        let db = &inner.db;
-        tokio::task::block_in_place(|| -> Result<()> {
-            f.sync_data()?;
-            db.ack_chunks(&fid, &hash, &acks)
-        })?;
-        acks.clear();
+        file.sync_data()?;
+        inner.db.ack_chunks(fid, &hash, &acks)?;
     }
     update(&|p| {
         p.reused = reused;
         p.done = resumed + reused;
     });
+    Ok(Prepared {
+        file,
+        groups,
+        resumed,
+        reused,
+    })
+}
 
-    // 3. The rest from peers, WINDOW requests in flight, acknowledged in batches.
+/// Chunks the request loop hands to the writer of one download.
+enum ToWriter {
+    /// A verified chunk and where it goes: (chunk index, offset) for each position with this content.
+    Chunk { data: Vec<u8>, at: Vec<(u32, u64)> },
+    /// Every chunk arrived: make the file durable; no acknowledgement is needed any more.
+    Complete,
+}
+
+/// Chunks queued for the writer at most; the request loop waits when the writer is this far behind.
+const WRITER_QUEUE: usize = 64;
+
+/// What one download's writer did (for the debug log).
+#[derive(Default)]
+struct WriterStats {
+    flushes: u32,
+    total: Duration,
+    max: Duration,
+}
+
+/// Starts the writer of one download on the blocking pool: it writes received chunks into the
+/// partial file and, every ACK_EVERY_CHUNKS chunks or ACK_EVERY, makes them durable and records them
+/// in the index (the acknowledgement an interrupted transfer resumes from). Before, the request loop
+/// did this itself and requested nothing new while a flush waited for the disk or for another write
+/// in the index. If the channel closes without `Complete` (the transfer stopped part-way), every
+/// chunk written is acknowledged.
+fn spawn_writer(
+    inner: Arc<Inner>,
+    file: Arc<File>,
+    fid: String,
+    hash: [u8; 32],
+) -> (mpsc::Sender<ToWriter>, tokio::task::JoinHandle<Result<WriterStats>>) {
+    let (tx, mut rx) = mpsc::channel::<ToWriter>(WRITER_QUEUE);
+    let task = tokio::task::spawn_blocking(move || -> Result<WriterStats> {
+        let mut stats = WriterStats::default();
+        let mut acks: Vec<u32> = Vec::new();
+        let mut last = Instant::now();
+        loop {
+            match rx.blocking_recv() {
+                Some(ToWriter::Chunk { data, at }) => {
+                    for (i, offset) in at {
+                        write_all_at(&file, &data, offset)?;
+                        acks.push(i);
+                    }
+                    if acks.len() >= ACK_EVERY_CHUNKS || last.elapsed() >= ACK_EVERY {
+                        flush_acks(&inner, &file, &fid, &hash, &mut acks, &mut stats)?;
+                        last = Instant::now();
+                    }
+                }
+                Some(ToWriter::Complete) => {
+                    file.sync_data()?;
+                    return Ok(stats);
+                }
+                None => {
+                    flush_acks(&inner, &file, &fid, &hash, &mut acks, &mut stats)?;
+                    return Ok(stats);
+                }
+            }
+        }
+    });
+    (tx, task)
+}
+
+fn flush_acks(
+    inner: &Inner,
+    file: &File,
+    fid: &str,
+    hash: &[u8; 32],
+    acks: &mut Vec<u32>,
+    stats: &mut WriterStats,
+) -> Result<()> {
+    if acks.is_empty() {
+        return Ok(());
+    }
+    let started = Instant::now();
+    file.sync_data()?;
+    inner.db.ack_chunks(fid, hash, acks)?;
+    let took = started.elapsed();
+    stats.flushes += 1;
+    stats.total += took;
+    stats.max = stats.max.max(took);
+    acks.clear();
+    Ok(())
+}
+
+/// Assembles `target` in the folder's transfer directory and verifies it.
+async fn download(
+    inner: &Arc<Inner>,
+    folder: &Arc<FolderRt>,
+    target: &FileEntry,
+    sources: &[DeviceId],
+) -> Result<Fetched> {
+    let fid = folder.row.folder_id.clone();
+    let hash = target.hash.context("a deletion has no content")?;
+    let temp = temp_path(folder, &hash);
+    let offsets = chunker::offsets(&target.chunks);
+    let conns: Vec<Arc<PeerConn>> = sources.iter().filter_map(|d| inner.conn(d)).collect();
+    let key = (fid.clone(), target.path.clone());
+    let _progress = ProgressGuard {
+        inner,
+        key: key.clone(),
+    };
+    // 1 and 2: the partial file, what an earlier run acknowledged, chunks found locally.
+    let Prepared {
+        file,
+        groups,
+        resumed,
+        reused,
+    } = off_worker(|| prepare_download(inner, folder, target, &temp, &offsets, &key, &conns))?;
+    let update = |f: &dyn Fn(&mut TransferProgress)| {
+        if let Some(p) = inner.transfers.lock().expect("transfers lock").get_mut(&key) {
+            f(p);
+        }
+    };
+
+    // 3. The rest from peers, WINDOW requests in flight; the writer stores what arrives.
     let mut fetched = 0u64;
     let mut done_bytes = resumed + reused;
     let mut source = None;
@@ -1476,10 +1741,11 @@ async fn download(
         // Each task answers (chunk hash, data, device that sent it).
         #[allow(clippy::type_complexity)]
         let mut set: JoinSet<Result<([u8; 32], Vec<u8>, DeviceId)>> = JoinSet::new();
-        let mut last_ack = Instant::now();
-        let mut stats = FlushStats::default();
+        let (writer, written) = spawn_writer(inner.clone(), file.clone(), fid.clone(), hash);
+        // Time the request loop waited for the writer (it only waits when the queue is full).
+        let mut waited = Duration::ZERO;
         let loop_started = Instant::now();
-        loop {
+        let received: Result<()> = loop {
             while set.len() < WINDOW {
                 let Some(h) = queue.pop_front() else { break };
                 let len = target.chunks[groups[&h][0]].len;
@@ -1487,48 +1753,50 @@ async fn download(
                 let folder_id = fid.clone();
                 set.spawn(async move { fetch_from(conns, folder_id, h, len).await.map(|(d, from)| (h, d, from)) });
             }
-            let Some(joined) = set.join_next().await else { break };
-            let result = joined.map_err(|e| anyhow!("chunk task failed: {e}")).and_then(|r| r);
-            let (h, data, from) = match result {
+            let Some(joined) = set.join_next().await else {
+                break Ok(());
+            };
+            let (h, data, from) = match joined.map_err(|e| anyhow!("chunk task failed: {e}")).and_then(|r| r) {
                 Ok(x) => x,
-                Err(e) => {
-                    set.abort_all();
-                    flush_acks(inner, &file, &fid, &hash, &mut acks, &mut stats)?;
-                    return Err(e);
-                }
+                Err(e) => break Err(e),
             };
             let len = target.chunks[groups[&h][0]].len;
             if data.len() != len as usize || hash_bytes(&data) != h {
-                set.abort_all();
-                flush_acks(inner, &file, &fid, &hash, &mut acks, &mut stats)?;
-                bail!("{from} sent a chunk that does not match its hash; refused");
+                break Err(anyhow!("{from} sent a chunk that does not match its hash; refused"));
             }
             source.get_or_insert(from);
             fetched += data.len() as u64;
-            for &i in &groups[&h] {
-                write_all_at(&file, &data, offsets[i])?;
-                acks.push(i as u32);
-                done_bytes += len as u64;
-            }
+            let at: Vec<(u32, u64)> = groups[&h].iter().map(|&i| (i as u32, offsets[i])).collect();
+            done_bytes += len as u64 * at.len() as u64;
             update(&|p| {
                 p.fetched = fetched;
                 p.done = done_bytes;
             });
-            if acks.len() >= ACK_EVERY_CHUNKS || last_ack.elapsed() >= ACK_EVERY {
-                flush_acks(inner, &file, &fid, &hash, &mut acks, &mut stats)?;
-                last_ack = Instant::now();
+            let t = Instant::now();
+            let handed = writer.send(ToWriter::Chunk { data, at }).await;
+            waited += t.elapsed();
+            if handed.is_err() {
+                // The writer stopped; its error is returned below.
+                break Ok(());
             }
+        };
+        set.abort_all();
+        if received.is_ok() {
+            let _ = writer.send(ToWriter::Complete).await;
         }
-        flush_acks(inner, &file, &fid, &hash, &mut acks, &mut stats)?;
+        drop(writer);
+        let stats = written.await.map_err(|e| anyhow!("chunk writer failed: {e}"))??;
         debug!(
             path = %target.path,
             fetched,
             ms = loop_started.elapsed().as_millis() as u64,
+            waited_ms = waited.as_millis() as u64,
             flushes = stats.flushes,
             flush_ms = stats.total.as_millis() as u64,
             flush_max_ms = stats.max.as_millis() as u64,
             "chunks fetched"
         );
+        received?;
     }
 
     // 4. Verify the whole file before it may replace anything.
@@ -1549,8 +1817,10 @@ async fn download(
     .await??;
     drop(file);
     if whole != hash {
-        let _ = fs::remove_file(&temp);
-        inner.db.write(|tx| db::finish_transfer(tx, &fid, &hash))?;
+        off_worker(|| {
+            let _ = fs::remove_file(&temp);
+            inner.db.write(|tx| db::finish_transfer(tx, &fid, &hash))
+        })?;
         bail!("{} failed verification after assembly; discarded", target.path);
     }
     Ok(Fetched {
@@ -1560,38 +1830,6 @@ async fn download(
         resumed,
         source,
     })
-}
-
-/// Time the request loop spent flushing acknowledgements in one download (for the debug log).
-#[derive(Default)]
-struct FlushStats {
-    flushes: u32,
-    total: Duration,
-    max: Duration,
-}
-
-fn flush_acks(
-    inner: &Inner,
-    file: &Arc<File>,
-    fid: &str,
-    hash: &[u8; 32],
-    acks: &mut Vec<u32>,
-    stats: &mut FlushStats,
-) -> Result<()> {
-    if acks.is_empty() {
-        return Ok(());
-    }
-    let started = Instant::now();
-    tokio::task::block_in_place(|| -> Result<()> {
-        file.sync_data()?;
-        inner.db.ack_chunks(fid, hash, acks)
-    })?;
-    let took = started.elapsed();
-    stats.flushes += 1;
-    stats.total += took;
-    stats.max = stats.max.max(took);
-    acks.clear();
-    Ok(())
 }
 
 /// What a person chose for a conflict.
@@ -1608,7 +1846,7 @@ pub enum Choice {
 
 /// Applies a person's choice for a conflict and records it.
 pub async fn resolve_choice(inner: &Arc<Inner>, id: i64, choice: Choice) -> Result<()> {
-    let c = inner.db.conflict(id)?.ok_or_else(|| anyhow!("no conflict {id}"))?;
+    let c = off_worker(|| inner.db.conflict(id))?.ok_or_else(|| anyhow!("no conflict {id}"))?;
     if c.resolved_ms.is_some() {
         bail!(
             "conflict {id} is already resolved ({})",
@@ -1621,48 +1859,53 @@ pub async fn resolve_choice(inner: &Arc<Inner>, id: i64, choice: Choice) -> Resu
     if c.kind == "case" {
         return resolve_case_choice(inner, &folder, &c, choice).await;
     }
-    let p = local_path(&folder, &c.path).map_err(|e| anyhow!("{}: {e}", c.path))?;
-    let copy = local_path(&folder, &c.copy_path).map_err(|e| anyhow!("{}: {e}", c.copy_path))?;
     let _g = folder.lock.lock().await;
-    let text = match choice {
-        Choice::KeepCurrent => {
-            match fs::remove_file(&copy) {
-                Ok(()) => {}
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                Err(e) => return Err(e).context("deleting the conflict copy"),
+    let text = off_worker(|| -> Result<String> {
+        let p = local_path(&folder, &c.path).map_err(|e| anyhow!("{}: {e}", c.path))?;
+        let copy = local_path(&folder, &c.copy_path).map_err(|e| anyhow!("{}: {e}", c.copy_path))?;
+        Ok(match choice {
+            Choice::KeepCurrent => {
+                match fs::remove_file(&copy) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(e).context("deleting the conflict copy"),
+                }
+                format!("kept {}; deleted {}", c.path, c.copy_path)
             }
-            format!("kept {}; deleted {}", c.path, c.copy_path)
-        }
-        Choice::KeepCopy => {
-            if !copy.exists() {
-                bail!("the conflict copy {} no longer exists", c.copy_path);
+            Choice::KeepCopy => {
+                if !copy.exists() {
+                    bail!("the conflict copy {} no longer exists", c.copy_path);
+                }
+                fs::rename(&copy, &p).context("replacing the file with the conflict copy")?;
+                format!("replaced {} with {}", c.path, c.copy_path)
             }
-            fs::rename(&copy, &p).context("replacing the file with the conflict copy")?;
-            format!("replaced {} with {}", c.path, c.copy_path)
-        }
-        Choice::KeepBoth => format!("kept both {} and {}", c.path, c.copy_path),
-    };
-    scan_locked(inner, &folder).await?;
+            Choice::KeepBoth => format!("kept both {} and {}", c.path, c.copy_path),
+        })
+    })?;
+    // Only the two names changed.
+    scan_paths_locked(inner, &folder, BTreeSet::from([c.path.clone(), c.copy_path.clone()])).await?;
     let now = now_ms();
-    inner.db.write(|tx| {
-        tx.execute(
-            "UPDATE conflicts SET resolved_ms = ?2, resolution = ?3 WHERE id = ?1",
-            rusqlite::params![id, now, text],
-        )?;
-        db::insert_history(
-            tx,
-            &HistoryEvent {
-                at_ms: now,
-                kind: "conflict-resolved".into(),
-                folder: Some(c.folder.clone()),
-                path: Some(c.path.clone()),
-                device_id: Some(inner.device_id.to_string()),
-                device_name: Some(inner.name.clone()),
-                detail: Some(text.clone()),
-                ..Default::default()
-            },
-        )?;
-        Ok(())
+    off_worker(|| {
+        inner.db.write(|tx| {
+            tx.execute(
+                "UPDATE conflicts SET resolved_ms = ?2, resolution = ?3 WHERE id = ?1",
+                rusqlite::params![id, now, text],
+            )?;
+            db::insert_history(
+                tx,
+                &HistoryEvent {
+                    at_ms: now,
+                    kind: "conflict-resolved".into(),
+                    folder: Some(c.folder.clone()),
+                    path: Some(c.path.clone()),
+                    device_id: Some(inner.device_id.to_string()),
+                    device_name: Some(inner.name.clone()),
+                    detail: Some(text.clone()),
+                    ..Default::default()
+                },
+            )?;
+            Ok(())
+        })
     })?;
     Ok(())
 }
@@ -1685,38 +1928,40 @@ async fn resolve_case_choice(
         Choice::KeepCurrent => {
             // Their name is deleted on every device; nothing changes here.
             let _g = folder.lock.lock().await;
-            let mut merged = inner
-                .db
-                .remote_versions(&fid, &c.copy_path)?
-                .iter()
-                .fold(VersionVector::new(), |a, v| a.merge(v));
-            if let Some(l) = inner.db.file(&fid, &c.copy_path)? {
-                merged = merged.merge(&l.entry.version);
-            }
-            let gone = tombstone(inner, &c.copy_path, &merged);
-            let now = now_ms();
-            let text = format!("kept {}; {} is deleted on the other devices", c.path, c.copy_path);
-            inner.db.write(|tx| {
-                db::put_file(tx, &fid, &gone, None)?;
-                if db::resolve_conflict(tx, c.id, &text, now)? {
-                    db::insert_history(
-                        tx,
-                        &HistoryEvent {
-                            at_ms: now,
-                            kind: "conflict-resolved".into(),
-                            folder: Some(fid.clone()),
-                            path: Some(c.path.clone()),
-                            device_id: Some(inner.device_id.to_string()),
-                            device_name: Some(inner.name.clone()),
-                            detail: Some(text.clone()),
-                            ..Default::default()
-                        },
-                    )?;
+            off_worker(|| -> Result<()> {
+                let mut merged = inner
+                    .db
+                    .remote_versions(&fid, &c.copy_path)?
+                    .iter()
+                    .fold(VersionVector::new(), |a, v| a.merge(v));
+                if let Some(l) = inner.db.file(&fid, &c.copy_path)? {
+                    merged = merged.merge(&l.entry.version);
                 }
+                let gone = tombstone(inner, &c.copy_path, &merged);
+                let now = now_ms();
+                let text = format!("kept {}; {} is deleted on the other devices", c.path, c.copy_path);
+                inner.db.write(|tx| {
+                    db::put_file(tx, &fid, &gone, None)?;
+                    if db::resolve_conflict(tx, c.id, &text, now)? {
+                        db::insert_history(
+                            tx,
+                            &HistoryEvent {
+                                at_ms: now,
+                                kind: "conflict-resolved".into(),
+                                folder: Some(fid.clone()),
+                                path: Some(c.path.clone()),
+                                device_id: Some(inner.device_id.to_string()),
+                                device_name: Some(inner.name.clone()),
+                                detail: Some(text.clone()),
+                                ..Default::default()
+                            },
+                        )?;
+                    }
+                    Ok(())
+                })?;
+                notify_changed(inner, folder);
                 Ok(())
             })?;
-            drop(_g);
-            notify_changed(inner, folder);
         }
         Choice::KeepCopy if !file_level => bail!(
             "{} is in a folder spelt {} on this device; keep both (their file moves into the folder as spelt \
@@ -1731,7 +1976,7 @@ async fn resolve_case_choice(
                 "keep-both"
             };
             // Carried out by the puller once the other file's content is here.
-            inner.db.write(|tx| db::set_conflict_choice(tx, c.id, name))?;
+            off_worker(|| inner.db.write(|tx| db::set_conflict_choice(tx, c.id, name)))?;
             folder.wake_puller.notify_one();
         }
     }
