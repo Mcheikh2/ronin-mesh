@@ -21,8 +21,16 @@ import { fileURLToPath } from "node:url";
 const here = path.dirname(fileURLToPath(import.meta.url));
 const project = path.resolve(here, "..", "..");
 const toolsDir = process.env.RONIN_ROOT ? path.join(process.env.RONIN_ROOT, "tools") : path.resolve(project, "..", "..", "tools");
-const require = createRequire(path.join(toolsDir, "package.json"));
-const { chromium } = require("playwright-core");
+// playwright-core from this repository (npm install --no-save playwright-core) or the studio's tools/.
+function loadPlaywright() {
+  for (const base of [project, toolsDir]) {
+    try {
+      return createRequire(path.join(base, "package.json"))("playwright-core");
+    } catch { /* try the next place */ }
+  }
+  throw new Error("playwright-core not found: run npm install --no-save playwright-core");
+}
+const { chromium } = loadPlaywright();
 
 const args = Object.fromEntries(process.argv.slice(2).map((a, i, all) => a.startsWith("--") ? [a.slice(2), all[i + 1] && !all[i + 1].startsWith("--") ? all[i + 1] : true] : null).filter(Boolean));
 const exe = process.platform === "win32" ? "ronin-mesh.exe" : "ronin-mesh";

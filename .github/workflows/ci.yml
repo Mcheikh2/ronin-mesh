@@ -1,0 +1,49 @@
+# Continuous integration for GitHub Actions.
+# Written for the repository but never run: the project was built and tested locally on Windows 11
+# (see tests/last-run.txt). Expect to adjust it on the first real run.
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Format
+        run: cargo fmt --check
+      - name: Lint
+        run: cargo clippy --all-targets -- -D warnings
+      - name: Tests (unit, protocol, boundaries, multi-device end to end on 127.0.0.1)
+        run: cargo test
+      - name: Throughput and memory measurement (release)
+        if: matrix.os == 'windows-latest'
+        run: cargo test --release --test e2e -- --include-ignored measure
+
+  release-build:
+    name: release build (windows x64)
+    runs-on: windows-latest
+    needs: test
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo build --release
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ronin-mesh-windows-x64
+          path: target/release/ronin-mesh.exe
