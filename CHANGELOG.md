@@ -11,9 +11,13 @@ Fixes from the first independent review (wave 2, see [VERIFICATION.md](VERIFICAT
 
 ### Fixed
 
-- **Security:** a paired device could write files outside a shared folder through a symbolic link or a
-  junction inside it (for example `docs -> C:\Users\me`). A path that passes through a link below the
-  folder root is now refused before anything is written, renamed or deleted, and the folder shows why.
+- **Security and data loss:** a paired device could write files outside a shared folder through a
+  symbolic link or a junction inside it (for example `docs -> C:\Users\me`). The same hole lost files
+  between honest devices: a file created in a directory that is a junction on another device was written
+  through the junction there, then seen as deleted by that device's next scan (scans skip links), and
+  the deletion reached every device, the one that created the file included. A path that passes through
+  a link below the folder root is now refused before anything is written, renamed or deleted, and the
+  folder shows why.
 - File names with C1 control characters (U+0080 to U+009F) are refused like the other control characters.
 - A version counter a peer pushed to the maximum no longer crashes a debug build or wraps around to an
   older-looking value in a release build.

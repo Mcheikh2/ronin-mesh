@@ -30,24 +30,25 @@
     "Product designer"
   ],
   "status": "alpha",
-  "status_note": "All nine required features are implemented and exercised by automated tests (80 Rust tests and a 24-check browser test, all passing in tests/last-run.txt; a fresh clone builds and passes cargo test --locked, tests/fresh-clone.txt), a CLI example runs three devices, and a Windows x64 release zip was built and started from builds/ronin-mesh/. Everything was tested on one Windows 11 machine with every device on 127.0.0.1: syncing between physical machines, LAN multicast discovery, Linux and macOS were never run, and nothing is security-audited.",
+  "status_note": "All nine required features are implemented and exercised by automated tests: 83 Rust tests and a 24-check browser test, 107 in all, passing in tests/last-run.txt (commit 1dfa6ea, version 0.1.1). An independent review (VERIFICATION.md, 2026-12-25) reproduced the builder's 0.1.0 results from a fresh clone, found that 0.1.0 wrote files through a symbolic link or junction inside a shared folder and then deleted them on every device, and fixed that and four smaller defects in 0.1.1, the release now in builds/ronin-mesh/. Everything was tested on one Windows 11 machine with every device on 127.0.0.1: syncing between physical machines, LAN multicast discovery, Linux and macOS were never run, and nothing is security-audited.",
   "working": [
     "device pairing: 8-digit one-time code (SPAKE2 inside Noise, key confirmation bound to the handshake) and a six-digit short authentication string confirmed on both devices; from the CLI (pair invite / join / confirm <digits>), the API and the web UI dialog (tests/protocol.rs, tests/api_boundaries.rs, tests/e2e.rs, tests/ui/ui_e2e.mjs, examples/three-devices.sh)",
     "encrypted communication: Noise_XX_25519_ChaChaPoly_BLAKE2s with long-term device keys; tampered, replayed, reordered and dropped frames and altered handshakes are refused; oversized messages refused before allocation (tests/protocol.rs, 17 tests)",
     "file hashing: BLAKE3 per chunk and per file; forged chunks refused, real ones accepted (unit tests, tests/peer_boundaries.rs)",
     "incremental synchronization: FastCDC chunks and incremental index exchange; 100 bytes inserted into a 4 MiB file transferred 35,837 bytes and reused 4,158,567; a rename transferred 0 bytes of content (tests/e2e.rs)",
     "conflict resolution: concurrent edits keep both versions under a deterministic rule, the conflict is listed on every device and resolved with keep-current, keep-copy or keep-both from the CLI, API or web UI; an edit beats a concurrent deletion (tests/e2e.rs, tests/ui/ui_e2e.mjs)",
-    "transfer resumption: a receiver killed a third of the way through a 48 MiB file resumed from 16,575,900 acknowledged bytes; between 402,209 and 550,242 bytes were sent twice (tests/e2e.rs)",
-    "bandwidth limits: token bucket per device or as a default, changed live; 12 MiB at a 2 MiB/s limit ran at 100.9 % of the limit (one run on a busy machine reached only 66.7 %, see docs/MEASUREMENTS.md), and the browser test measured 0.983 MiB/s against 1 MiB/s (tests/e2e.rs, tests/ui/ui_e2e.mjs)",
+    "transfer resumption: a receiver killed a third of the way through a 48 MiB file resumed from 16,598,503 acknowledged bytes, with 657,119 to 876,965 bytes sent twice (402,209 to 699,196 in four earlier runs); a sender killed a third of the way through: the receiver kept all 17,234,378 bytes it had and nothing half-written appeared in its folder (tests/e2e.rs)",
+    "bandwidth limits: token bucket per device or as a default, changed live; the default is saved in config.toml and survives a restart (since 0.1.1); 12 MiB at a 2 MiB/s limit ran at 100.7 % of the limit (one run on a busy machine reached only 66.7 %, see docs/MEASUREMENTS.md), and the browser test measured 0.989 MiB/s against 1 MiB/s (tests/e2e.rs, tests/ui/ui_e2e.mjs, scripts/review-qa.sh)",
     "local network discovery over loopback UDP beacons: devices see each other and pair by device id (tests/e2e.rs, examples/three-devices.sh)",
     "synchronization history: every change, decision, connection and refusal with bytes transferred, reused and resumed, in the CLI, API and web UI timeline (tests/e2e.rs, tests/ui/ui_e2e.mjs, docs/screenshots/04-history.png)",
     "two and three devices end to end: create, modify, rename, delete; files relayed through a common peer; syncing continues when one device is gone (tests/e2e.rs, examples/three-devices.sh)",
     "local API protection: bearer token, Host and Origin checks, strict Content-Security-Policy, loopback-only addresses, clear errors for 20 kinds of invalid input (tests/api_boundaries.rs)",
-    "hostile peers: unpaired devices get nothing; 20 hostile paths refused; a device reads only folders shared with it (tests/peer_boundaries.rs)",
+    "hostile peers: unpaired devices get nothing; 20 hostile paths refused; a device reads only folders shared with it; a path through a symbolic link or junction inside a shared folder is refused before anything is written, renamed or deleted (since 0.1.1); a folder added while a rate-limited link is busy still asks that peer for its index (since 0.1.1) (tests/peer_boundaries.rs, scripts/review-qa.sh)",
     "a missing or unmounted folder is reported and never turned into deletions (tests/e2e.rs)",
     "web UI: transit map with one lane per folder and moving transfer markers, pairing dialog, conflict cards, history timeline, bandwidth charts with offline gaps, share and limit forms; keyboard order, visible focus, accessible names and text contrast checked (tests/ui/ui_e2e.mjs)",
-    "fresh clone: cargo build --locked and cargo test --locked pass, 79 tests (tests/fresh-clone.txt)",
-    "release zip built by scripts/release.sh from a clean checkout and started from builds/ronin-mesh/ by scripts/check-release.sh: one device with its web UI and API, then the three-device example (results at the end of builds/ronin-mesh/BUILD.txt)"
+    "fresh clone: the builder's clone of d921d8a passed cargo build --locked and cargo test --locked, 79 tests (tests/fresh-clone.txt); the review's clone of 891dd71 passed cargo test (79) and scripts/run-all-tests.sh (104) (VERIFICATION.md)",
+    "release zip 0.1.1 built by scripts/release.sh from commit e10da21 (tag v0.1.1) and started from builds/ronin-mesh/ by scripts/check-release.sh: one device with its web UI and API, then the three-device example (results at the end of builds/ronin-mesh/BUILD.txt)",
+    "start-up and command-line error paths: damaged mesh.db, identity.key, config.toml and api.token, a second daemon on the same home and nine kinds of invalid command each give a clear message and exit code 1; the API refuses missing, wrong and query-string tokens, foreign Host and Origin headers and a 3 MB body (scripts/review-qa.sh, run on the packaged 0.1.1 binary; VERIFICATION.md)"
   ],
   "missing": [],
   "untested": [
@@ -57,37 +58,44 @@
     "the GitHub Actions workflow in .github/workflows/ci.yml (written, never run)",
     "screen readers, 200 % zoom and narrow windows in the web UI",
     "folders with 100,000 or more files, and memory with many devices",
-    "the periodic-scan fallback when the file watcher is unavailable"
+    "the periodic-scan fallback when the file watcher is unavailable",
+    "names that differ only in case arriving from a case-sensitive system or a hostile device (reading the code suggests endless rescans on Windows; VERIFICATION.md)",
+    "the symbolic-link variant of the link test on Linux and macOS (on Windows the test uses a junction)",
+    "conflict copies of names close to the 255-byte limit"
   ],
   "known_limitations": [
     "no NAT traversal, relays or global discovery: devices must reach each other directly",
     "files are fetched one at a time, so many small files are slow (7 to 14 ms per 4 KiB file over loopback in the measured runs)",
     "empty directories, permissions, extended attributes and symbolic links are not synced; no ignore patterns",
-    "a rename is recorded as a new file plus a deletion (content reused, not re-sent)",
+    "a rename is recorded as a new file plus a deletion (content reused, not re-sent), except a rename that only changes the case on Windows, which re-sent the content in the review's test",
     "the device key and API token are plain files protected only by the home directory's permissions",
-    "not security-audited; spake2 0.4.0 states it has never been independently audited",
+    "not security-audited (one independent review by another AI agent, VERIFICATION.md, is not an audit); spake2 0.4.0 states it has never been independently audited",
     "conflict-copy names carry the time in UTC",
     "on a busy machine a transfer can run well below its upload limit (66.7 % of it in one test run): the receiver pauses its requests while it writes acknowledgements",
-    "Windows x64 is the only prebuilt release, and it is unsigned"
+    "Windows x64 is the only prebuilt release, and it is unsigned",
+    "a symbolic link or junction inside a shared folder blocks the files that would go behind it: they are refused and shown as the folder's problem until the link or the file is removed; replacing a synced directory with a link makes its files look deleted, and that deletion syncs",
+    "after a sending device restarts, the receiver resumes only after its retry back-off (8.0 s from kill to finished file in the test)",
+    "a folder added without --peer is shared with every paired device, including devices paired later",
+    "direction-changing characters such as U+202E are allowed in file names"
   ],
   "dependencies": [
     "none at run time: one binary with SQLite compiled in; the web UI needs a browser",
     "building: Rust 1.91 or newer (tested with 1.100.1) and a C compiler for the bundled SQLite",
     "UI test only: playwright-core and an installed Google Chrome"
   ],
-  "install": "Windows x64: unzip builds/ronin-mesh/ronin-mesh-0.1.0-windows-x64.zip and check it against SHA256SUMS.txt. From source: git clone <repository> ronin-mesh && cd ronin-mesh && cargo build --release",
+  "install": "Windows x64: unzip builds/ronin-mesh/ronin-mesh-0.1.1-windows-x64.zip and check it against SHA256SUMS.txt. From source: git clone <repository> ronin-mesh && cd ronin-mesh && cargo build --release",
   "launch": "ronin-mesh init --name laptop && ronin-mesh daemon   (in another terminal: ronin-mesh ui-url, then open the printed http://127.0.0.1:47220/#token=... address)",
   "test_command": "bash scripts/run-all-tests.sh   (cargo test; cargo build --release; cargo test --release --test e2e -- --include-ignored measure; node tests/ui/ui_e2e.mjs --bin target/release/ronin-mesh.exe)",
   "build": {
     "ran": true,
     "ok": true,
     "command": "bash scripts/release.sh ../../builds/ronin-mesh   (cargo build --release --locked, then the zip, SHA256SUMS.txt and BUILD.txt)",
-    "artifact": "builds/ronin-mesh/ronin-mesh-0.1.0-windows-x64.zip",
+    "artifact": "builds/ronin-mesh/ronin-mesh-0.1.1-windows-x64.zip",
     "date": "2026-12-25"
   },
   "tests": {
     "ran": true,
-    "passed": 104,
+    "passed": 107,
     "failed": 0,
     "skipped": 0,
     "command": "bash scripts/run-all-tests.sh",
@@ -136,6 +144,12 @@
       "caption": "Three devices from the command line: pairing by code and by discovered id, files relayed through bravo, a 16-byte edit transferring only the changed chunks, status and history",
       "kind": "terminal",
       "command": "node \"$RONIN_ROOT/tools/termshot.mjs\" --out docs/screenshots/07-three-devices-cli.png --cwd . --title \"ronin-mesh: three devices from the command line\" --width 1180 --max-lines 80 -- bash examples/three-devices.sh"
+    },
+    {
+      "file": "docs/screenshots/review-link-refused.png",
+      "caption": "Taken by the independent review from the packaged 0.1.1 binary: bravo's folder card refuses link/planted.txt because link is a junction pointing outside the folder (0.1.0 wrote the file there)",
+      "kind": "browser",
+      "command": "bash scripts/review-qa.sh <dir>/ronin-mesh.exe keep; node \"$RONIN_ROOT/tools/shot-web.mjs\" --out docs/screenshots/review-link-refused.png --url \"$(<dir>/ronin-mesh.exe --home .scratch/review-qa/b-home ui-url)\" --wait-for \".folder-problem\" --wait-ms 1500 --fail-on-error; then ronin-mesh stop for both homes (docs/screenshots/README.md)"
     }
   ],
   "performance": [
@@ -153,55 +167,62 @@
     },
     {
       "metric": "bytes sent twice after the receiver is killed mid-transfer",
-      "value": "between 402,209 and 550,242 bytes of a 50,331,648-byte file (run at d7ea7be: 587,464 to 699,196); 16,575,900 bytes reused from the partial file",
-      "method": "tests/e2e.rs a_transfer_resumes_after_the_receiver_is_killed (upload held at 8 MiB/s, process killed at one third), debug build, final run at commit 077f358 (tests/last-run.txt)",
+      "value": "between 657,119 and 876,965 bytes of a 50,331,648-byte file in the latest run (402,209 to 699,196 in four earlier runs); 16,598,503 bytes reused from the partial file",
+      "method": "tests/e2e.rs a_transfer_resumes_after_the_receiver_is_killed (upload held at 8 MiB/s, process killed at one third), debug build, run at commit 1dfa6ea (tests/last-run.txt)",
+      "date": "2026-12-25"
+    },
+    {
+      "metric": "resumption after the sender is killed mid-transfer",
+      "value": "the receiver kept all 17,234,378 bytes it had of a 50,331,648-byte file and fetched the other 33,097,270; 8.0 s from the kill to the finished file, mostly retry back-off",
+      "method": "tests/e2e.rs a_transfer_resumes_after_the_sender_is_killed (8 MiB/s limit, sender killed at one third, restarted after 1.5 s), debug build, run at commit 1dfa6ea",
       "date": "2026-12-25"
     },
     {
       "metric": "achieved rate under a 2 MiB/s upload limit",
-      "value": "2,115,842 B/s (100.9 % of the limit) for 12 MiB; 100.7 % at d7ea7be; once 66.7 % in a fresh clone right after a full build, then 101.0, 100.8 and 90.2 % in the same clone",
+      "value": "2,110,873 B/s (100.7 % of the limit) for 12 MiB at 1dfa6ea; 100.9 % in the review's clone of 891dd71 and at 077f358; once 66.7 % in a fresh clone right after a full build, then 101.0, 100.8 and 90.2 % in the same clone",
       "method": "tests/e2e.rs the_upload_limit_holds: file size over the time from transfer start to completion on the receiver, debug build",
       "date": "2026-12-25"
     },
     {
       "metric": "achieved rate under a 1 MiB/s upload limit (web UI test)",
-      "value": "0.983 MiB/s mean over 75 half-second samples (0.986 at d7ea7be)",
+      "value": "0.989 MiB/s mean over 75 half-second samples at 1dfa6ea (0.987, 0.983 and 0.986 in earlier runs)",
       "method": "tests/ui/ui_e2e.mjs, release build, 64 MiB file, samples above 64 KiB/s",
       "date": "2026-12-25"
     },
     {
       "metric": "throughput, one 256 MiB file",
-      "value": "120.9 MiB/s (earlier runs the same day: 169.0 and 111.0 MiB/s)",
-      "method": "tests/e2e.rs measure_throughput_memory_and_startup, release build, both devices on one shared machine over loopback, final run at commit 077f358",
+      "value": "127.0 MiB/s at 1dfa6ea (earlier runs the same day: 111.0, 120.5, 120.9 and 169.0 MiB/s)",
+      "method": "tests/e2e.rs measure_throughput_memory_and_startup, release build, both devices on one shared machine over loopback, run at commit 1dfa6ea",
       "date": "2026-12-25"
     },
     {
       "metric": "throughput, 1,000 files of 4 KiB plus the 256 MiB file",
-      "value": "16.0 MiB/s overall, 16.21 s for 272,531,456 bytes (earlier runs: 29.1 and 17.0 MiB/s)",
+      "value": "16.6 MiB/s overall, 15.67 s for 272,531,456 bytes (earlier runs: 16.0, 17.0, 17.6 and 29.1 MiB/s)",
       "method": "same test",
       "date": "2026-12-25"
     },
     {
       "metric": "indexing 1,000 files of 4 KiB plus a 256 MiB file",
-      "value": "1.30 s (earlier runs: 1.33 s and 1.93 s)",
+      "value": "1.47 s (earlier runs: 1.30, 1.33, 1.37 and 1.93 s)",
       "method": "same test, from add-folder to the folder-indexed history event",
       "date": "2026-12-25"
     },
     {
       "metric": "peak memory while syncing that set",
-      "value": "sender 19,644,416 bytes, receiver 21,962,752 bytes (PeakWorkingSet64); 10,903,552 bytes after start",
+      "value": "sender 20,254,720 bytes, receiver 23,511,040 bytes (PeakWorkingSet64); 10,924,032 bytes after start",
       "method": "same test, PowerShell Get-Process",
       "date": "2026-12-25"
     },
     {
       "metric": "daemon start to ready, empty index",
-      "value": "4 to 9 ms (earlier runs: 3 to 4 ms and 6 to 8 ms)",
+      "value": "6 ms and 6 ms (earlier runs: 3 to 9 ms)",
       "method": "time printed by the daemon from Node::start to the API socket bound; process creation not included",
       "date": "2026-12-25"
     }
   ],
   "blockers": [],
   "next_milestones": [
+    "stop the rescan loop on names that differ only in case, and test it with a hostile peer",
     "run the end-to-end suite between two physical machines and test LAN multicast discovery",
     "Linux and macOS builds in CI",
     "fetch several small files at once",
@@ -210,10 +231,26 @@
     "an independent security review of pairing and the peer boundary"
   ],
   "review": {
-    "verdict": "not reviewed",
-    "by": "",
-    "date": "",
-    "open_issues": []
+    "verdict": "verified-with-issues",
+    "by": "verify agent, wave 2",
+    "date": "2026-12-25",
+    "open_issues": [
+      "medium: names differing only in case (A.txt, a.txt) from a case-sensitive or hostile peer make a Windows device rescan the folder up to 50 times per 5 s for as long as the entry exists; the second name never syncs (found by reading sync.rs; not reproduced)",
+      "medium: one std::sync::Mutex around the SQLite connection serves every async task; acknowledgement flushes stall transfers on a busy machine (66.7 % of the limit once)",
+      "medium: large folders untested: needs are recomputed from every entry each round and files are fetched one at a time (16.6 MiB/s for 1,000 files of 4 KiB plus 256 MiB)",
+      "low: replacing a synced directory with a link or junction makes its files look deleted, and the deletion syncs to the other devices",
+      "low: a file refused because of a link stays needed for good, shown as 'Receiving 1 file' plus the problem line",
+      "low: a conflict copy of a name close to 255 bytes exceeds the name limit, so the conflict never completes (found by reading conflict.rs; not reproduced)",
+      "low: direction-changing characters such as U+202E are allowed in names and can disguise them",
+      "low: a link created by a local program between the link check and the write is not caught",
+      "low: a rename that only changes the case re-sends the content",
+      "low: after a sender restarts the receiver waits out its retry back-off (8.0 s measured)",
+      "low: raising an upload limit does not wake a writer already sleeping off its debt",
+      "low: the pairing exchange has no per-message timeout; a silent peer holds its session until the connection drops (each try uses one of the invitation's 5 attempts)",
+      "low: the nearby-device table has no size limit (matters in LAN mode, which is untested)",
+      "low: a folder added without --peer is shared with every paired device, including later ones (intended; documented)",
+      "info: never run: physical machines, LAN multicast, Linux and macOS, the CI workflow, screen readers and zoom; spake2 0.4.0 is unaudited"
+    ]
   },
   "updated": "2026-12-25"
 }
