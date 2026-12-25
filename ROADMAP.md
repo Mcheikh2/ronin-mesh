@@ -9,7 +9,10 @@ Plans, not promises. Ordered by what would help users most.
 - **Linux and macOS builds in CI.** The workflow in `.github/workflows/ci.yml` is written but has never
   run.
 - **Many small files faster.** Files are fetched one after another; fetching several at once and
-  batching index writes should raise the measured 17 MiB/s for 1,000 small files.
+  batching index writes should raise the measured throughput for 1,000 small files (about 7 ms each).
+- **Keep the pipe full during acknowledgements.** The receiver stops requesting chunks while it flushes
+  a batch of acknowledgements to disk. On a busy machine one test run reached only 66.7 % of a 2 MiB/s
+  limit; flushing in the background, with at most one flush in flight, should keep transfers at the limit.
 - **Ignore patterns** (`.rmeshignore`) and syncing empty directories.
 - **Renames as renames** in the history and on the wire (today: a create that reuses every chunk, then a
   delete).
