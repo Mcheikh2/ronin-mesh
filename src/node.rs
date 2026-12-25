@@ -86,6 +86,8 @@ pub struct PeerConn {
     pub requested: Mutex<HashSet<String>>,
     /// The folders the peer announced in its latest Hello; looked at again when a folder is added here.
     pub announced: Mutex<Vec<FolderAnnounce>>,
+    /// When a chunk of each folder was last sent to this peer (for the UI's map).
+    pub sent_folders: Mutex<HashMap<String, Instant>>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -744,6 +746,7 @@ async fn run_peer(
         serving: AtomicUsize::new(0),
         requested: Mutex::new(HashSet::new()),
         announced: Mutex::new(Vec::new()),
+        sent_folders: Mutex::new(HashMap::new()),
     });
     // Two simultaneous connections: both devices keep the one dialled by the smaller device id.
     {
@@ -1030,7 +1033,10 @@ async fn serve_chunk(inner: Arc<Inner>, conn: Arc<PeerConn>, id: u32, folder: St
         None
     };
     let msg = match data {
-        Some(data) => Message::ChunkData { id, data },
+        Some(data) => {
+            conn.sent_folders.lock().expect("sent lock").insert(folder, Instant::now());
+            Message::ChunkData { id, data }
+        }
         None => Message::ChunkMissing { id },
     };
     let _ = conn.out.send(msg).await;

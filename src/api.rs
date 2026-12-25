@@ -60,6 +60,12 @@ pub struct PeerView {
     pub bytes_in: u64,
     /// (time ms, upload bytes/s, download bytes/s), newest last.
     pub samples: Vec<(i64, f64, f64)>,
+    /// Folders this device shares with the peer and the peer announced on the current connection.
+    pub syncing: Vec<String>,
+    /// Folders this device offers to the peer (whether or not the peer has added them).
+    pub offered: Vec<String>,
+    /// Folders whose chunks were sent to the peer in the last three seconds.
+    pub sending: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -252,6 +258,29 @@ pub fn state_view(inner: &Inner) -> StateView {
             let r = rates.get(&p.device_id).cloned().unwrap_or_default();
             let last = r.samples.back().copied();
             let connected = conn.as_ref().is_some_and(|c| !c.is_closed());
+            let offered: Vec<String> = inner
+                .folder_list()
+                .iter()
+                .filter(|f| inner.db.shared_with(&f.row.folder_id, &p.device_id).unwrap_or(false))
+                .map(|f| f.row.folder_id.clone())
+                .collect();
+            let syncing: Vec<String> = match conn.as_ref().filter(|_| connected) {
+                Some(c) => {
+                    let announced = c.announced.lock().expect("announced lock");
+                    offered.iter().filter(|f| announced.iter().any(|a| &a.folder == *f)).cloned().collect()
+                }
+                None => Vec::new(),
+            };
+            let sending: Vec<String> = match conn.as_ref().filter(|_| connected) {
+                Some(c) => {
+                    let recent = std::time::Instant::now() - std::time::Duration::from_secs(3);
+                    let mut v: Vec<String> =
+                        c.sent_folders.lock().expect("sent lock").iter().filter(|(_, t)| **t > recent).map(|(f, _)| f.clone()).collect();
+                    v.sort();
+                    v
+                }
+                None => Vec::new(),
+            };
             PeerView {
                 id: p.device_id.to_string(),
                 name: p.name.clone(),
@@ -266,6 +295,9 @@ pub fn state_view(inner: &Inner) -> StateView {
                 bytes_out: r.bytes_out,
                 bytes_in: r.bytes_in,
                 samples: r.samples.iter().copied().collect(),
+                syncing,
+                offered,
+                sending,
             }
         })
         .collect();

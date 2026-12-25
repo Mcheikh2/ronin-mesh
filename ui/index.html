@@ -1,0 +1,144 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ronin Mesh</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="/style.css">
+<script src="/app.js" defer></script>
+</head>
+<body>
+<a class="skip" href="#main">Skip to the content</a>
+<header class="top">
+  <div class="brand">
+    <svg class="mark" viewBox="0 0 40 24" aria-hidden="true" focusable="false">
+      <path d="M4 12 H36" stroke="#0a0a0a" stroke-width="5" stroke-linecap="round"/>
+      <circle cx="6" cy="12" r="5" fill="#fff" stroke="#0a0a0a" stroke-width="3"/>
+      <circle cx="20" cy="12" r="5" fill="#fff" stroke="#0a0a0a" stroke-width="3"/>
+      <circle cx="34" cy="12" r="5" fill="#fff" stroke="#0a0a0a" stroke-width="3"/>
+    </svg>
+    <span class="wordmark">Ronin Mesh</span>
+  </div>
+  <div class="me" id="me">
+    <span class="me-label">This device</span>
+    <strong id="me-name">-</strong>
+    <span class="mono" id="me-id"></span>
+  </div>
+  <nav aria-label="Sections">
+    <a href="#network">Network</a>
+    <a href="#folders">Folders</a>
+    <a href="#conflicts">Conflicts <span class="count" id="nav-conflicts" hidden></span></a>
+    <a href="#history">History</a>
+    <a href="#bandwidth">Bandwidth</a>
+  </nav>
+</header>
+
+<main id="main" tabindex="-1">
+  <div class="notice" id="notice" role="status" aria-live="polite" hidden></div>
+
+  <section id="network" class="band" aria-labelledby="network-h">
+    <div class="band-head">
+      <h2 id="network-h">Network</h2>
+      <p class="sub" id="network-sub">Devices are stations; each shared folder is a line.</p>
+    </div>
+    <div class="network-grid">
+      <figure class="map">
+        <svg id="map" viewBox="0 0 760 360" role="img" aria-labelledby="map-desc"></svg>
+        <figcaption id="map-desc" class="map-caption"></figcaption>
+        <ul class="legend" id="legend" aria-label="Lines"></ul>
+      </figure>
+      <div class="devices">
+        <h3>Devices</h3>
+        <ul class="device-list" id="device-list"></ul>
+        <div class="actions">
+          <button type="button" class="primary" id="invite-btn">Invite a device</button>
+          <button type="button" id="join-btn">Join a device</button>
+        </div>
+        <h3 class="nearby-h">Nearby</h3>
+        <p class="hint" id="nearby-hint"></p>
+        <ul class="nearby-list" id="nearby-list"></ul>
+      </div>
+    </div>
+  </section>
+
+  <section id="folders" class="band" aria-labelledby="folders-h">
+    <div class="band-head">
+      <h2 id="folders-h">Folders</h2>
+      <p class="sub">A folder syncs with every device that adds a folder with the same id.</p>
+    </div>
+    <div class="folders-grid">
+      <div>
+        <ul class="folder-list" id="folder-list"></ul>
+        <h3 class="after-list">Transfers</h3>
+        <ul class="transfer-list" id="transfer-list"></ul>
+      </div>
+      <form id="add-folder" class="panel" novalidate>
+        <h3>Share a folder</h3>
+        <label for="af-path">Folder on this device</label>
+        <input id="af-path" name="path" autocomplete="off" spellcheck="false" placeholder="C:\Users\you\Documents\notes" required>
+        <label for="af-id">Folder id</label>
+        <input id="af-id" name="id" autocomplete="off" spellcheck="false" placeholder="notes" required aria-describedby="af-id-help">
+        <p class="help" id="af-id-help">Lower-case letters, digits, dot, dash, underscore. Use the same id on the other devices.</p>
+        <fieldset id="af-peers">
+          <legend>Share with</legend>
+          <p class="help" id="af-peers-empty">Every paired device.</p>
+        </fieldset>
+        <button type="submit" class="primary">Share</button>
+        <p class="form-msg" id="af-msg" role="status" aria-live="polite"></p>
+      </form>
+    </div>
+  </section>
+
+  <section id="conflicts" class="band" aria-labelledby="conflicts-h">
+    <div class="band-head">
+      <h2 id="conflicts-h">Conflicts</h2>
+      <p class="sub">When two devices change a file at the same time, both versions are kept. Choose what stays.</p>
+    </div>
+    <div id="conflict-list" class="conflict-list"></div>
+  </section>
+
+  <section id="history" class="band" aria-labelledby="history-h">
+    <div class="band-head">
+      <h2 id="history-h">History</h2>
+      <p class="sub">Everything this device received, sent, decided and refused, newest first.</p>
+      <label class="inline" for="history-folder">Folder
+        <select id="history-folder"><option value="">All</option></select>
+      </label>
+    </div>
+    <ol class="timeline" id="history-list"></ol>
+  </section>
+
+  <section id="bandwidth" class="band" aria-labelledby="bandwidth-h">
+    <div class="band-head">
+      <h2 id="bandwidth-h">Bandwidth</h2>
+      <p class="sub">Upload to each device is held to its limit; the last two minutes are drawn.</p>
+    </div>
+    <div class="bw-grid">
+      <div id="bw-charts" class="bw-charts"></div>
+      <form id="limit-form" class="panel" novalidate>
+        <h3>Upload limit</h3>
+        <label for="lim-peer">Applies to</label>
+        <select id="lim-peer"><option value="">Every device (default)</option></select>
+        <label for="lim-rate">Rate</label>
+        <input id="lim-rate" autocomplete="off" spellcheck="false" placeholder="2MiB" aria-describedby="lim-help">
+        <p class="help" id="lim-help">Per second, for example 512KiB or 2MiB. 0 means no limit.</p>
+        <div class="row">
+          <button type="submit" class="primary">Set limit</button>
+          <button type="button" id="lim-default">Use the default</button>
+        </div>
+        <p class="form-msg" id="lim-msg" role="status" aria-live="polite"></p>
+      </form>
+    </div>
+  </section>
+</main>
+
+<dialog id="pair-dialog" aria-labelledby="pair-title">
+  <div class="dialog-head">
+    <h2 id="pair-title">Pair a device</h2>
+    <button type="button" class="close" id="pair-close">Close</button>
+  </div>
+  <div id="pair-body"></div>
+</dialog>
+</body>
+</html>
