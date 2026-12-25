@@ -16,7 +16,10 @@ Plans, not promises. Ordered by what would help users most.
   limit; flushing in the background, with at most one flush in flight, should keep transfers at the limit.
 - **Ignore patterns** (`.rmeshignore`) and syncing empty directories.
 - **Renames as renames** in the history and on the wire (today: a create that reuses every chunk, then a
-  delete).
+  delete; a rename that only changes the case re-sends the content).
+- **Open findings of the first review** (`VERIFICATION.md`): names that differ only in case arriving
+  from another system, conflict copies of names near the 255-byte limit, direction-changing characters
+  in names, a refused file shown as "Receiving", and the one database lock that async tasks wait on.
 
 ## Later
 

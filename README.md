@@ -109,6 +109,8 @@ ronin-mesh add-folder ~/Documents/notes --id notes
 ronin-mesh add-folder ~/Photos --id photos --peer <device id>   # only with that device
 ```
 
+Without `--peer`, a folder is shared with every paired device, including devices you pair later.
+
 Everyday commands: `status`, `history [--folder notes]`, `conflicts [--all]`,
 `resolve <id> keep-current|keep-copy|keep-both`, `limit 2MiB [--peer <id>]`, `rescan`, `stop`.
 Every command takes `--home <dir>` to pick a device home (several devices can run on one machine).
@@ -170,12 +172,13 @@ On one Windows 11 machine over loopback, on 2026-12-25 (method and the full tabl
 | What | Result |
 |---|---|
 | 100 bytes inserted into a 4 MiB file | 35,837 bytes transferred, 4,158,567 reused |
-| A renamed file | 0 bytes of content transferred |
-| Receiver killed a third of the way through 48 MiB | 16,575,900 bytes kept from the partial file; 0.40 to 0.55 MB sent twice |
-| 12 MiB with a 2 MiB/s upload limit | 100.9 % of the limit (one run on a busy machine: 66.7 %) |
-| One 256 MiB file (release build) | 120.9 MiB/s in the final run; 111.0 and 169.0 MiB/s in two earlier runs |
-| 1,000 files of 4 KiB plus the 256 MiB file | 16.0 MiB/s overall (17.0 and 29.1 earlier): small files are slow |
-| Peak memory while syncing them | 18.7 MiB sender, 20.9 MiB receiver |
+| A renamed file | 0 bytes of content transferred (a rename that only changed the case re-sent the file in the review's test) |
+| Receiver killed a third of the way through 48 MiB | 16,598,503 bytes kept from the partial file; 0.66 to 0.88 MB sent twice (0.40 to 0.70 MB in earlier runs) |
+| Sender killed a third of the way through 48 MiB | all 17,234,378 bytes the receiver had were kept; done 8.0 s after the kill, mostly retry waits |
+| 12 MiB with a 2 MiB/s upload limit | 100.7 % of the limit (one run on a busy machine: 66.7 %) |
+| One 256 MiB file (release build) | 127.0 MiB/s in the latest run; 111.0 to 169.0 MiB/s in four earlier runs |
+| 1,000 files of 4 KiB plus the 256 MiB file | 16.6 MiB/s overall (16.0 to 29.1 earlier): small files are slow |
+| Peak memory while syncing them | 19.3 MiB sender, 22.4 MiB receiver |
 
 These are loopback numbers with both devices on one machine that other jobs were using at the same
 time; nothing was measured over a real network.
@@ -197,10 +200,12 @@ The last full run is in [tests/last-run.txt](tests/last-run.txt); accessibility 
   tried; LAN multicast discovery and syncing between physical machines were never run.
 * No NAT traversal, relays or global discovery: devices must reach each other directly.
 * Empty directories, file permissions, extended attributes and symbolic links are not synced. There are
-  no ignore patterns.
+  no ignore patterns. A symbolic link or junction inside a shared folder is never written through: a
+  file that would land behind one is refused, and the folder shows the reason.
 * Files are fetched one at a time, so thousands of small files sync much slower than one large file
   (see the measurements).
-* A rename is seen as a new file plus a deletion (the content is reused, not re-sent).
+* A rename is seen as a new file plus a deletion (the content is reused, not re-sent), except a rename
+  that only changes upper and lower case on Windows, which re-sent the content in the review's test.
 * The device key and API token are plain files in the device home, protected only by its file
   permissions.
 * The pairing crate (`spake2`) has never been audited; see SECURITY.md for why pairing still holds when

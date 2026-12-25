@@ -1,6 +1,7 @@
 # Decisions
 
 Decisions taken while building Ronin Mesh 0.1.0, all on 2026-12-25, with the reason for each.
+Decisions 28 to 34 were taken the same day by the independent review (wave 2) that made 0.1.1.
 
 ## Product
 
@@ -93,3 +94,26 @@ Decisions taken while building Ronin Mesh 0.1.0, all on 2026-12-25, with the rea
 27. **Windows x64 zip only** for 0.1.0, made by `scripts/release.sh` from a clean checkout of the commit
     tagged `v0.1.0` (`cargo build --release --locked`; thin LTO, symbols stripped) and started from the
     release folder by `scripts/check-release.sh`. Other platforms build from source.
+
+## Review (wave 2)
+
+28. **Fix only what is proven, keep the rest as open issues.** Each fix in 0.1.1 started from a test or a
+    reproduction that failed on `891dd71`. Design limits found by reading the code (one database lock
+    shared by async tasks, files fetched one at a time, names that differ only in case, very long
+    conflict-copy names) are listed in `VERIFICATION.md` with a severity instead of being refactored.
+29. **A link inside a shared folder is refused, not followed and not replaced.** Following it is the hole;
+    deleting or replacing it would destroy something the person made on purpose. The file stays needed,
+    the folder shows the reason, and the person can remove the link or the file on the other device.
+30. **`PeerConn::send_later` spawns one task per message**, only for the two messages that must not be
+    lost (the `Hello` after a folder is added and `IndexRequest`). Blocking the connection's reader on a
+    full queue could stall it; the remaining `try_send` uses (`Pong`, `ChunkMissing` when a peer asks
+    for too much) are harmless to lose. Two spawned sends can arrive in either order; the receiver answers
+    an `IndexRequest` from its own sharing table, so the order does not matter.
+31. **The default limit is saved in `config.toml`**, where `init --limit` writes it and the README
+    documents it, not in the index with the per-device limits.
+32. **Version 0.1.1 with its own tag `v0.1.1`.** A rebuilt zip still called 0.1.0 could not be told apart
+    from the reviewed one. The `v0.1.0` tag stays, so 0.1.0 can be rebuilt and compared.
+33. **The 0.1.0 zip was removed from `builds/ronin-mesh/`**, which now holds only the 0.1.1 release: the
+    0.1.0 binary writes through links in a shared folder. Its SHA-256 is recorded in `VERIFICATION.md`.
+34. **The review's manual QA is a committed script** (`scripts/review-qa.sh`, Windows only), so every
+    manual result in `VERIFICATION.md` can be produced again; its data stays under `.scratch/`.

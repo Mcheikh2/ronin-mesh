@@ -25,7 +25,7 @@ flowchart LR
 | `ids` | Device identity: the long-term X25519 key pair; `DeviceId` = base32 of the first 15 bytes of `BLAKE3-derive("ronin-mesh v1 device id", public key)` (24 characters, shown in groups of six); `ShortId` = the first 8 bytes of the same hash, used in version vectors and conflict-copy names. |
 | `vv` | Version vectors: increment, merge, compare (equal, newer, older, concurrent). |
 | `chunker` | Content-defined chunking with FastCDC (v2020; min 4 KiB, average 16 KiB, max 64 KiB) and BLAKE3 per chunk and per file, streaming. |
-| `pathsafe` | The path boundary: every path a peer sends is validated and mapped below the folder root, or refused. |
+| `pathsafe` | The path boundary: every path a peer sends is validated and mapped below the folder root, or refused; `check_no_links` refuses a path that passes through a symbolic link or junction below the root. |
 | `conflict` | Pure conflict rules: who keeps the name, the deterministic conflict-copy name, and parsing a copy's name back into the original path and device tag. |
 | `bucket` | Token bucket (pure core with explicit time, async wrapper). |
 | `proto` | Wire messages (serde + postcard) and size limits. |
@@ -114,7 +114,10 @@ for folders it shares with that peer.
   copied locally; only the others are requested from peers that announced the same content. Chunks are
   verified with BLAKE3 before they are written, and the whole file is verified before it is renamed into
   place with the original modification time. Up to 16 chunk requests are in flight per file; files are
-  fetched one after another.
+  fetched one after another. Before anything is written, renamed or deleted, the path is checked for
+  links (`sync::local_path`): a symbolic link or junction anywhere below the folder root stops the change,
+  so a file a peer names is not written through a link to somewhere outside the folder (a link that a
+  local program creates between the check and the write is not caught).
 * Devices relay: a file that reaches bravo from alpha is offered by bravo to charlie like any of its own
   files, so devices that never paired with each other still converge through a common peer.
 
