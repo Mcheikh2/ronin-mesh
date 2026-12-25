@@ -120,18 +120,15 @@ enum Cmd {
 
 #[derive(Subcommand)]
 enum PairCmd {
-    /// Open an invitation, show its code, then compare the authentication string when a device joins.
+    /// Open an invitation and show its code; when a device joins, type the digits it shows.
     Invite {
-        /// Accept only if the authentication string equals this value (for scripts); otherwise you are asked.
-        #[arg(long)]
-        accept: Option<String>,
-        /// Print the code and return without waiting.
+        /// Print the code and return; finish later with `pair confirm`.
         #[arg(long)]
         no_wait: bool,
         #[arg(long, default_value_t = 600)]
         timeout: u64,
     },
-    /// Join another device's invitation with the code it shows.
+    /// Join another device's invitation with the code it shows; then type the digits it shows.
     Join {
         code: String,
         /// The other device's sync address, host:port.
@@ -140,10 +137,24 @@ enum PairCmd {
         /// Or the other device's id, if it is visible through discovery.
         #[arg(long)]
         device: Option<String>,
+        /// Start and return; finish later with `pair confirm`.
         #[arg(long)]
-        accept: Option<String>,
+        no_wait: bool,
         #[arg(long, default_value_t = 600)]
         timeout: u64,
+    },
+    /// Finish a pairing: give the 6 digits the other device shows. Different digits refuse it.
+    Confirm {
+        digits: String,
+        #[arg(long, default_value_t = 60)]
+        timeout: u64,
+    },
+    /// Refuse the pairing that waits for a decision.
+    Refuse,
+    /// Show the open invitation and the pairing sessions.
+    Show {
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -397,72 +408,93 @@ fn find_session(v: &PairingView, id: u64) -> Option<&SessionView> {
     v.sessions.iter().find(|s| s.id == id)
 }
 
-/// Waits for the session to need a decision, asks for it (or compares with `accept`), then waits for
-/// the result. Returns the exit code.
-fn confirm_session(c: &Client, id: u64, accept: Option<String>, timeout: Duration) -> Result<ExitCode> {
-    let deadline = Instant::now() + timeout;
-    let mut asked = false;
+fn digits_of(s: &str) -> String {
+    s.chars().filter(|c| c.is_ascii_digit()).collect()
+}
+
+/// Waits until session `id` needs a decision; returns its authentication string and the peer's name.
+fn wait_for_sas(c: &Client, id: u64, deadline: Instant) -> Result<(String, String)> {
     loop {
-        if Instant::now() > deadline {
-            bail!("pairing did not finish within {} s", timeout.as_secs());
-        }
         let v: PairingView = c.get("/api/pair")?;
         let s = find_session(&v, id).ok_or_else(|| anyhow!("pairing session {id} disappeared"))?;
         match s.phase.as_str() {
-            "awaiting-decision" if !asked => {
-                asked = true;
-                let sas = s.sas.clone().unwrap_or_default();
-                let peer = s.peer_name.clone().unwrap_or_else(|| "the other device".into());
-                println!();
-                println!("  Authentication string:  {sas}");
-                println!("  Compare it with the one {peer} shows.");
-                let yes = match &accept {
-                    Some(expected) => {
-                        let a: String = expected.chars().filter(|c| c.is_ascii_digit()).collect();
-                        let b: String = sas.chars().filter(|c| c.is_ascii_digit()).collect();
-                        if a != b {
-                            eprintln!("  The strings differ ({expected} expected): refusing to pair.");
-                        }
-                        a == b
-                    }
-                    None => {
-                        print!("  Same digits on both devices? Type yes to pair: ");
-                        std::io::stdout().flush().ok();
-                        let mut line = String::new();
-                        std::io::stdin().lock().read_line(&mut line)?;
-                        matches!(line.trim().to_ascii_lowercase().as_str(), "y" | "yes")
-                    }
-                };
-                let _: Ack = c.post(&format!("/api/pair/{id}/decision"), &DecisionRequest { accept: yes })?;
-                if !yes {
-                    println!("Pairing refused.");
-                    return Ok(ExitCode::from(3));
-                }
-                println!("  Waiting for the other device to confirm...");
+            "awaiting-decision" => {
+                return Ok((
+                    s.sas.clone().unwrap_or_default(),
+                    s.peer_name.clone().unwrap_or_else(|| "the other device".into()),
+                ));
             }
+            "failed" => bail!("pairing failed: {}", s.error.clone().unwrap_or_default()),
+            "rejected" => bail!("the pairing was refused"),
+            _ => {}
+        }
+        if Instant::now() > deadline {
+            bail!("the other device did not answer in time");
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
+/// Posts the decision for session `id` (accept only when `typed` equals the session's string), then
+/// waits for the outcome on both devices. Returns the exit code.
+fn decide_session(c: &Client, id: u64, sas: &str, typed: &str, deadline: Instant) -> Result<ExitCode> {
+    let accept = !typed.is_empty() && digits_of(typed) == digits_of(sas);
+    if !accept {
+        if typed.is_empty() {
+            println!("Refused.");
+        } else {
+            println!("The digits differ ({sas} here): pairing refused. Someone may be in the middle; try again.");
+        }
+    }
+    let _: Ack = c.post(&format!("/api/pair/{id}/decision"), &DecisionRequest { accept })?;
+    if !accept {
+        return Ok(ExitCode::from(3));
+    }
+    println!("Digits match. Waiting for the other device to confirm too...");
+    loop {
+        let v: PairingView = c.get("/api/pair")?;
+        let s = find_session(&v, id).ok_or_else(|| anyhow!("pairing session {id} disappeared"))?;
+        match s.phase.as_str() {
             "paired" => {
+                let id = s.peer_id.as_deref().and_then(ronin_mesh::ids::DeviceId::parse);
                 println!(
                     "Paired with {} ({}).",
                     s.peer_name.clone().unwrap_or_default(),
-                    s.peer_id.clone().unwrap_or_default()
+                    id.map(|d| d.grouped()).unwrap_or_default()
                 );
                 return Ok(ExitCode::SUCCESS);
             }
             "rejected" => {
-                println!("The pairing was not confirmed on both devices.");
+                println!("The other device refused the pairing.");
                 return Ok(ExitCode::from(3));
             }
             "failed" => bail!("pairing failed: {}", s.error.clone().unwrap_or_default()),
             _ => {}
         }
-        std::thread::sleep(Duration::from_millis(250));
+        if Instant::now() > deadline {
+            bail!("the other device did not confirm in time");
+        }
+        std::thread::sleep(Duration::from_millis(200));
     }
+}
+
+/// Interactive end of `invite` and `join`: shows the string and asks for the digits on the other device.
+fn confirm_interactively(c: &Client, id: u64, timeout: Duration) -> Result<ExitCode> {
+    let deadline = Instant::now() + timeout;
+    let (sas, peer) = wait_for_sas(c, id, deadline)?;
+    println!();
+    println!("  This device shows:  {sas}");
+    print!("  Type the 6 digits {peer} shows (Enter refuses): ");
+    std::io::stdout().flush().ok();
+    let mut line = String::new();
+    std::io::stdin().lock().read_line(&mut line)?;
+    decide_session(c, id, &sas, line.trim(), deadline)
 }
 
 fn pair(home: &Home, cmd: PairCmd) -> Result<ExitCode> {
     let c = Client::from_home(home)?;
     match cmd {
-        PairCmd::Invite { accept, no_wait, timeout } => {
+        PairCmd::Invite { no_wait, timeout } => {
             let before: PairingView = c.get("/api/pair")?;
             let known: Vec<u64> = before.sessions.iter().map(|s| s.id).collect();
             let inv: api::InvitationView = c.post("/api/pair/invite", &serde_json::json!({}))?;
@@ -485,13 +517,74 @@ fn pair(home: &Home, cmd: PairCmd) -> Result<ExitCode> {
                 }
                 std::thread::sleep(Duration::from_millis(250));
             };
-            confirm_session(&c, id, accept, Duration::from_secs(timeout))
+            confirm_interactively(&c, id, Duration::from_secs(timeout))
         }
-        PairCmd::Join { code, addr, device, accept, timeout } => {
+        PairCmd::Join { code, addr, device, no_wait, timeout } => {
             let r: JoinResponse = c
                 .post("/api/pair/join", &JoinRequest { code, address: addr, device_id: device })
                 .context("starting to pair")?;
-            confirm_session(&c, r.session, accept, Duration::from_secs(timeout))
+            if no_wait {
+                println!("Pairing session {} started; finish it with: ronin-mesh pair confirm <digits>", r.session);
+                return Ok(ExitCode::SUCCESS);
+            }
+            confirm_interactively(&c, r.session, Duration::from_secs(timeout))
+        }
+        PairCmd::Confirm { digits, timeout } => {
+            if digits_of(&digits).len() != 6 {
+                bail!("give the 6 digits the other device shows, for example 123 456");
+            }
+            let deadline = Instant::now() + Duration::from_secs(timeout);
+            let id = loop {
+                let v: PairingView = c.get("/api/pair")?;
+                let open: Vec<&SessionView> = v
+                    .sessions
+                    .iter()
+                    .filter(|s| matches!(s.phase.as_str(), "connecting" | "verifying" | "awaiting-decision") && s.local_decision.is_none())
+                    .collect();
+                match open.as_slice() {
+                    [one] => break one.id,
+                    [] => {}
+                    _ => bail!("several pairings are in progress; refuse the extra ones first (ronin-mesh pair show)"),
+                }
+                if Instant::now() > deadline {
+                    bail!("no pairing is in progress");
+                }
+                std::thread::sleep(Duration::from_millis(200));
+            };
+            let (sas, _) = wait_for_sas(&c, id, deadline)?;
+            decide_session(&c, id, &sas, &digits, deadline)
+        }
+        PairCmd::Refuse => {
+            let v: PairingView = c.get("/api/pair")?;
+            let mut n = 0;
+            for s in v.sessions.iter().filter(|s| s.phase == "awaiting-decision" && s.local_decision.is_none()) {
+                let _: Ack = c.post(&format!("/api/pair/{}/decision", s.id), &DecisionRequest { accept: false })?;
+                n += 1;
+            }
+            println!("{n} pairing(s) refused.");
+            Ok(ExitCode::SUCCESS)
+        }
+        PairCmd::Show { json } => {
+            let v: PairingView = c.get("/api/pair")?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&v)?);
+                return Ok(ExitCode::SUCCESS);
+            }
+            match &v.invitation {
+                Some(i) => println!("Invitation open: code {} ({} attempts left)", i.formatted, i.attempts_left),
+                None => println!("No invitation open."),
+            }
+            for s in &v.sessions {
+                println!(
+                    "  session {:<3} {:<8} {:<18} {:<10} {}",
+                    s.id,
+                    s.role,
+                    s.phase,
+                    s.peer_name.clone().unwrap_or_else(|| "-".into()),
+                    s.sas.clone().unwrap_or_default()
+                );
+            }
+            Ok(ExitCode::SUCCESS)
         }
     }
 }

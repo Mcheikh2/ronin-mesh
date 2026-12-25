@@ -70,6 +70,40 @@ pub fn is_copy(rel_path: &str) -> bool {
     rel_path.rsplit('/').next().is_some_and(|f| f.contains(".sync-conflict-"))
 }
 
+/// For a name made by `copy_name` (possibly with a `-N` counter before the extension): the original
+/// path and the tag of the device whose version the copy holds.
+pub fn parse_copy(rel_path: &str) -> Option<(String, String)> {
+    const MARK: &str = ".sync-conflict-";
+    let (dir, file) = match rel_path.rfind('/') {
+        Some(i) => (&rel_path[..=i], &rel_path[i + 1..]),
+        None => ("", rel_path),
+    };
+    let at = file.rfind(MARK)?;
+    let stem = &file[..at];
+    let rest = file[at + MARK.len()..].as_bytes();
+    let stamp_ok = rest.len() >= 23
+        && rest[..8].iter().all(u8::is_ascii_digit)
+        && rest[8] == b'-'
+        && rest[9..15].iter().all(u8::is_ascii_digit)
+        && rest[15] == b'-'
+        && rest[16..23].iter().all(|c| c.is_ascii_uppercase() || (b'2'..=b'7').contains(c));
+    if !stamp_ok || stem.is_empty() {
+        return None;
+    }
+    let tag = String::from_utf8(rest[16..23].to_vec()).ok()?;
+    let mut tail = &file[at + MARK.len() + 23..];
+    if let Some(after) = tail.strip_prefix('-') {
+        let digits = after.bytes().take_while(u8::is_ascii_digit).count();
+        if digits > 0 {
+            tail = &after[digits..];
+        }
+    }
+    if !(tail.is_empty() || tail.starts_with('.')) {
+        return None;
+    }
+    Some((format!("{dir}{stem}{tail}"), tag))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -119,6 +153,16 @@ mod tests {
         assert_eq!(copy_name("a/b/archive.tar.gz", ms, 77), format!("a/b/archive.tar.sync-conflict-20260101-000000-{tag}.gz"));
         assert_eq!(copy_name("Makefile", ms, 77), format!("Makefile.sync-conflict-20260101-000000-{tag}"));
         assert_eq!(copy_name("x/.bashrc", ms, 77), format!("x/.bashrc.sync-conflict-20260101-000000-{tag}"));
+        for original in ["notes.txt", "a/b/archive.tar.gz", "Makefile", "x/.bashrc"] {
+            let copy = copy_name(original, ms, 77);
+            assert_eq!(parse_copy(&copy), Some((original.to_string(), tag.clone())), "{copy}");
+        }
+        assert_eq!(
+            parse_copy(&format!("d/notes.sync-conflict-20260101-000000-{tag}-2.txt")),
+            Some(("d/notes.txt".to_string(), tag.clone()))
+        );
+        assert_eq!(parse_copy("notes.sync-conflict-2026-oops.txt"), None);
+        assert_eq!(parse_copy("plain.txt"), None);
         assert!(is_copy(&copy_name("x/y.txt", ms, 1)));
         assert!(!is_copy("x/y.txt"));
         assert!(crate::pathsafe::validate(&copy_name("a/b.txt", ms, u64::MAX)).is_ok());

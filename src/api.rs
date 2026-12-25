@@ -393,7 +393,7 @@ struct ConflictQuery {
 }
 
 async fn get_conflicts(State(st): State<Arc<ApiState>>, Query(q): Query<ConflictQuery>) -> ApiResult<Vec<ConflictRow>> {
-    Ok(Json(st.inner.db.conflicts(q.all.unwrap_or(false))?))
+    Ok(Json(sync::conflict_list(&st.inner, q.all.unwrap_or(false))?))
 }
 
 async fn post_resolve(State(st): State<Arc<ApiState>>, Path(id): Path<String>, body: Bytes) -> ApiResult<Ack> {

@@ -352,7 +352,8 @@ async fn apply(
                 device_id: dev_id,
                 device_name: Some(dev_name.clone()),
                 bytes_fetched: Some(fetched.fetched),
-                bytes_reused: Some(fetched.reused + fetched.resumed),
+                bytes_reused: Some(fetched.reused),
+                bytes_resumed: Some(fetched.resumed),
                 detail: Some(transfer_detail(&maker, &dev_name, entry.size, &fetched)),
                 ..Default::default()
             },
@@ -361,8 +362,68 @@ async fn apply(
     })?;
     drop(_g);
     info!(folder = %fid, path = %entry.path, fetched = fetched.fetched, reused = fetched.reused, resumed = fetched.resumed, "applied remote version");
+    if !had_file && conflict::is_copy(&entry.path) {
+        if let Err(e) = note_received_copy(inner, &fid, &entry) {
+            warn!(folder = %fid, path = %entry.path, "listing a received conflict copy: {e:#}");
+        }
+    }
     notify_changed(inner, folder);
     Ok(true)
+}
+
+/// A conflict copy made on another device: list the conflict here too, so every device shows it.
+fn note_received_copy(inner: &Inner, fid: &str, copy: &FileEntry) -> Result<()> {
+    let Some((original, tag)) = conflict::parse_copy(&copy.path) else { return Ok(()) };
+    // The original may arrive after its copy; `conflict_list` fills its details in when shown.
+    let (kept_by, kept_ms) = match inner.db.file(fid, &original)?.filter(|f| !f.entry.deleted) {
+        Some(orig) => (inner.label(orig.entry.modified_by), orig.entry.modified_ms),
+        None => (String::new(), 0),
+    };
+    let copy_by = inner.label_for_tag(&tag);
+    let now = now_ms();
+    inner.db.write(|tx| {
+        if db::insert_conflict(tx, fid, &original, &copy.path, &kept_by, kept_ms, &copy_by, copy.modified_ms, now)? {
+            db::insert_history(
+                tx,
+                &HistoryEvent {
+                    at_ms: now,
+                    kind: "conflict".into(),
+                    folder: Some(fid.to_string()),
+                    path: Some(original.clone()),
+                    device_name: Some(copy_by.clone()),
+                    detail: Some(format!(
+                        "{original} was edited on {copy_by} and on another device at the same time; {copy_by}'s version is kept as {}",
+                        copy.path
+                    )),
+                    ..Default::default()
+                },
+            )?;
+        }
+        Ok(())
+    })
+}
+
+/// Open and (with `all`) resolved conflicts. For open ones the details of both versions are read
+/// from the index, so they describe the files as they are now.
+pub fn conflict_list(inner: &Inner, all: bool) -> Result<Vec<db::ConflictRow>> {
+    let mut rows = inner.db.conflicts(all)?;
+    for r in rows.iter_mut() {
+        let current = inner.db.file(&r.folder, &r.path)?.filter(|f| !f.entry.deleted);
+        let copy = inner.db.file(&r.folder, &r.copy_path)?.filter(|f| !f.entry.deleted);
+        r.current_exists = current.is_some();
+        r.copy_exists = copy.is_some();
+        if r.resolved_ms.is_some() {
+            continue;
+        }
+        if let Some(f) = current {
+            r.kept_by = inner.label(f.entry.modified_by);
+            r.kept_ms = f.entry.modified_ms;
+        }
+        if let Some(c) = copy {
+            r.copy_ms = c.entry.modified_ms;
+        }
+    }
+    Ok(rows)
 }
 
 fn transfer_detail(maker: &str, source: &str, size: u64, f: &Fetched) -> String {
@@ -523,7 +584,9 @@ fn record_conflict(
         if let Some(h) = target_hash {
             db::finish_transfer(tx, fid, &h)?;
         }
-        db::insert_conflict(tx, fid, &kept.path, &copy.path, &kept_by, winner.modified_ms, &copy_by, loser.modified_ms, now)?;
+        if !db::insert_conflict(tx, fid, &kept.path, &copy.path, &kept_by, winner.modified_ms, &copy_by, loser.modified_ms, now)? {
+            return Ok(());
+        }
         db::insert_history(
             tx,
             &HistoryEvent {
@@ -533,7 +596,8 @@ fn record_conflict(
                 path: Some(kept.path.clone()),
                 device_name: Some(copy_by.clone()),
                 bytes_fetched: Some(fetched.fetched),
-                bytes_reused: Some(fetched.reused + fetched.resumed),
+                bytes_reused: Some(fetched.reused),
+                bytes_resumed: Some(fetched.resumed),
                 detail: Some(format!(
                     "edited on {kept_by} and on {copy_by} at the same time; {kept_by}'s version keeps the name, {copy_by}'s is kept as {}",
                     copy.path
@@ -692,7 +756,7 @@ async fn download(inner: &Arc<Inner>, folder: &Arc<FolderRt>, target: &FileEntry
             kind: "transfer-resumed".into(),
             folder: Some(fid.clone()),
             path: Some(target.path.clone()),
-            bytes_reused: Some(resumed),
+            bytes_resumed: Some(resumed),
             detail: Some(format!(
                 "{} of {} verified in the partial file; requesting only the rest",
                 format_bytes(resumed),

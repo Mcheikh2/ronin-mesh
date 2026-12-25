@@ -80,6 +80,8 @@ pub struct PeerConn {
     pub serving: AtomicUsize,
     /// Folders this connection already asked the peer's index of.
     pub requested: Mutex<HashSet<String>>,
+    /// The folders the peer announced in its latest Hello; looked at again when a folder is added here.
+    pub announced: Mutex<Vec<FolderAnnounce>>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -260,6 +262,18 @@ impl Inner {
             .ok()
             .and_then(|ps| ps.into_iter().find(|p| p.public_key.short_id() == short).map(|p| p.name))
             .unwrap_or_else(|| short_tag(short))
+    }
+
+    /// The name of the device with this seven-character tag (as found in conflict copy names).
+    pub fn label_for_tag(&self, tag: &str) -> String {
+        if short_tag(self.short_id) == tag {
+            return self.name.clone();
+        }
+        self.db
+            .peers()
+            .ok()
+            .and_then(|ps| ps.into_iter().find(|p| short_tag(p.public_key.short_id()) == tag).map(|p| p.name))
+            .unwrap_or_else(|| tag.to_string())
     }
 
     pub fn peer_name(&self, id: &DeviceId) -> String {
@@ -448,6 +462,9 @@ pub fn add_folder(inner: &Arc<Inner>, path: &Path, folder_id: &str, peers: &[Dev
     let conns: Vec<_> = inner.conns.lock().expect("conns lock").values().cloned().collect();
     for c in conns {
         let _ = c.out.try_send(inner.hello(&c.device_id));
+        // The peer may have announced this folder before it existed here.
+        let announced = c.announced.lock().expect("announced lock").clone();
+        handle_hello(inner, &c, &announced);
     }
     Ok(row)
 }
@@ -722,6 +739,7 @@ async fn run_peer(
         bytes_in: AtomicU64::new(0),
         serving: AtomicUsize::new(0),
         requested: Mutex::new(HashSet::new()),
+        announced: Mutex::new(Vec::new()),
     });
     // Two simultaneous connections: both devices keep the one dialled by the smaller device id.
     {
@@ -862,6 +880,7 @@ async fn reader_loop(inner: &Arc<Inner>, conn: &Arc<PeerConn>, rx: &mut Receiver
 }
 
 fn handle_hello(inner: &Arc<Inner>, conn: &Arc<PeerConn>, folders: &[FolderAnnounce]) {
+    *conn.announced.lock().expect("announced lock") = folders.to_vec();
     for a in folders {
         if !proto::valid_folder_id(&a.folder) || inner.folder(&a.folder).is_none() {
             continue;
@@ -1042,6 +1061,9 @@ async fn discovery_loop(inner: Arc<Inner>, transport: Transport) {
                         inner.nearby.lock().expect("nearby lock").observe(&b, from, now_ms(), &inner.device_id);
                     }
                 }
+                // Windows reports an earlier beacon to a port where no device listens as a reset
+                // on the next receive; the socket stays usable.
+                Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => {}
                 Err(e) => {
                     debug!("beacon receive failed: {e}");
                     tokio::time::sleep(Duration::from_millis(200)).await;

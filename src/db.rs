@@ -109,6 +109,7 @@ CREATE TABLE history (
   device_name   TEXT,
   bytes_fetched INTEGER,
   bytes_reused  INTEGER,
+  bytes_resumed INTEGER,
   detail        TEXT
 );
 CREATE INDEX history_by_time ON history (at_ms);
@@ -168,7 +169,10 @@ pub struct HistoryEvent {
     pub device_id: Option<String>,
     pub device_name: Option<String>,
     pub bytes_fetched: Option<u64>,
+    /// Bytes found in the local index (same folder) instead of being sent.
     pub bytes_reused: Option<u64>,
+    /// Bytes already verified in the partial file of an interrupted transfer.
+    pub bytes_resumed: Option<u64>,
     pub detail: Option<String>,
 }
 
@@ -185,6 +189,12 @@ pub struct ConflictRow {
     pub detected_ms: i64,
     pub resolved_ms: Option<i64>,
     pub resolution: Option<String>,
+    /// Filled by `sync::conflict_list`: whether a file is at the original name now.
+    #[serde(default)]
+    pub current_exists: bool,
+    /// Filled by `sync::conflict_list`: whether the conflict copy is still on disk.
+    #[serde(default)]
+    pub copy_exists: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -272,7 +282,8 @@ fn history_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<HistoryEvent> {
         device_name: r.get(6)?,
         bytes_fetched: r.get::<_, Option<i64>>(7)?.map(|v| v as u64),
         bytes_reused: r.get::<_, Option<i64>>(8)?.map(|v| v as u64),
-        detail: r.get(9)?,
+        bytes_resumed: r.get::<_, Option<i64>>(9)?.map(|v| v as u64),
+        detail: r.get(10)?,
     })
 }
 
@@ -289,6 +300,8 @@ fn conflict_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ConflictRow> {
         detected_ms: r.get(8)?,
         resolved_ms: r.get(9)?,
         resolution: r.get(10)?,
+        current_exists: true,
+        copy_exists: true,
     })
 }
 
@@ -660,7 +673,7 @@ impl Db {
     pub fn history(&self, limit: usize, folder: Option<&str>) -> Result<Vec<HistoryEvent>> {
         self.read(|c| {
             let mut st = c.prepare(
-                "SELECT id, at_ms, kind, folder_id, path, device_id, device_name, bytes_fetched, bytes_reused, detail
+                "SELECT id, at_ms, kind, folder_id, path, device_id, device_name, bytes_fetched, bytes_reused, bytes_resumed, detail
                  FROM history WHERE (?1 IS NULL OR folder_id = ?1) ORDER BY id DESC LIMIT ?2",
             )?;
             st.query_map(params![folder, limit as i64], history_from_row)?.collect()
@@ -766,8 +779,8 @@ pub fn touch_file(tx: &Transaction<'_>, folder: &str, path: &str, size: u64, mti
 
 pub fn insert_history(tx: &Transaction<'_>, ev: &HistoryEvent) -> rusqlite::Result<i64> {
     tx.execute(
-        "INSERT INTO history (at_ms, kind, folder_id, path, device_id, device_name, bytes_fetched, bytes_reused, detail)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        "INSERT INTO history (at_ms, kind, folder_id, path, device_id, device_name, bytes_fetched, bytes_reused, bytes_resumed, detail)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
         params![
             ev.at_ms,
             ev.kind,
@@ -777,6 +790,7 @@ pub fn insert_history(tx: &Transaction<'_>, ev: &HistoryEvent) -> rusqlite::Resu
             ev.device_name,
             ev.bytes_fetched.map(|v| v as i64),
             ev.bytes_reused.map(|v| v as i64),
+            ev.bytes_resumed.map(|v| v as i64),
             ev.detail
         ],
     )?;
@@ -800,13 +814,18 @@ pub fn insert_conflict(
     copy_by: &str,
     copy_ms: i64,
     now: i64,
-) -> rusqlite::Result<()> {
-    tx.execute(
-        "INSERT OR IGNORE INTO conflicts (folder_id, path, copy_path, kept_by, kept_ms, copy_by, copy_ms, detected_ms)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+) -> rusqlite::Result<bool> {
+    let n = tx.execute(
+        "INSERT INTO conflicts (folder_id, path, copy_path, kept_by, kept_ms, copy_by, copy_ms, detected_ms)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+         ON CONFLICT (folder_id, copy_path) DO UPDATE SET
+           path = excluded.path, kept_by = excluded.kept_by, kept_ms = excluded.kept_ms,
+           copy_by = excluded.copy_by, copy_ms = excluded.copy_ms, detected_ms = excluded.detected_ms,
+           resolved_ms = NULL, resolution = NULL
+         WHERE conflicts.resolved_ms IS NOT NULL",
         params![folder, path, copy_path, kept_by, kept_ms, copy_by, copy_ms, now],
     )?;
-    Ok(())
+    Ok(n > 0)
 }
 
 /// Marks open conflicts resolved. With `copy_path`, only the conflict of that copy.
