@@ -114,7 +114,12 @@ impl PeerConn {
         let id = self.next_req.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
         self.pending.lock().expect("pending lock").insert(id, tx);
-        let msg = Message::ChunkRequest { id, folder: folder.to_string(), hash, len };
+        let msg = Message::ChunkRequest {
+            id,
+            folder: folder.to_string(),
+            hash,
+            len,
+        };
         if self.out.send(msg).await.is_err() {
             self.pending.lock().expect("pending lock").remove(&id);
             return Err(ChunkError::Closed);
@@ -240,7 +245,10 @@ pub fn init_home(home: &Home, config: &Config) -> Result<DeviceId> {
 
 impl Inner {
     pub fn history(&self, ev: HistoryEvent) {
-        let ev = HistoryEvent { at_ms: if ev.at_ms == 0 { now_ms() } else { ev.at_ms }, ..ev };
+        let ev = HistoryEvent {
+            at_ms: if ev.at_ms == 0 { now_ms() } else { ev.at_ms },
+            ..ev
+        };
         if let Err(e) = self.db.add_history(&ev) {
             warn!("history write failed: {e:#}");
         }
@@ -268,7 +276,11 @@ impl Inner {
         self.db
             .peers()
             .ok()
-            .and_then(|ps| ps.into_iter().find(|p| p.public_key.short_id() == short).map(|p| p.name))
+            .and_then(|ps| {
+                ps.into_iter()
+                    .find(|p| p.public_key.short_id() == short)
+                    .map(|p| p.name)
+            })
             .unwrap_or_else(|| short_tag(short))
     }
 
@@ -280,16 +292,26 @@ impl Inner {
         self.db
             .peers()
             .ok()
-            .and_then(|ps| ps.into_iter().find(|p| short_tag(p.public_key.short_id()) == tag).map(|p| p.name))
+            .and_then(|ps| {
+                ps.into_iter()
+                    .find(|p| short_tag(p.public_key.short_id()) == tag)
+                    .map(|p| p.name)
+            })
             .unwrap_or_else(|| tag.to_string())
     }
 
     pub fn peer_name(&self, id: &DeviceId) -> String {
-        self.db.peer(id).ok().flatten().map(|p| p.name).unwrap_or_else(|| id.tag().to_string())
+        self.db
+            .peer(id)
+            .ok()
+            .flatten()
+            .map(|p| p.name)
+            .unwrap_or_else(|| id.tag().to_string())
     }
 
     fn effective_limit(&self, peer: &PeerRow) -> u64 {
-        peer.limit_bps.unwrap_or_else(|| self.default_limit.load(Ordering::Relaxed))
+        peer.limit_bps
+            .unwrap_or_else(|| self.default_limit.load(Ordering::Relaxed))
     }
 
     /// Applies limits to live connections after a change.
@@ -315,7 +337,11 @@ impl Inner {
     }
 
     fn hello(&self, peer: &DeviceId) -> Message {
-        Message::Hello { name: self.name.clone(), listen_port: Some(self.sync_addr.port()), folders: self.announcements(peer) }
+        Message::Hello {
+            name: self.name.clone(),
+            listen_port: Some(self.sync_addr.port()),
+            folders: self.announcements(peer),
+        }
     }
 
     pub fn is_shutting_down(&self) -> bool {
@@ -339,9 +365,12 @@ impl Node {
         if token.len() < 32 {
             bail!("{} is too short to be an API token", home.token_path().display());
         }
-        let listener = TcpListener::bind(config.listen)
-            .await
-            .with_context(|| format!("binding the sync listener on {} (is another device running?)", config.listen))?;
+        let listener = TcpListener::bind(config.listen).await.with_context(|| {
+            format!(
+                "binding the sync listener on {} (is another device running?)",
+                config.listen
+            )
+        })?;
         let sync_addr = listener.local_addr()?;
         let (shutdown, _) = watch::channel(false);
         let inner = Arc::new(Inner {
@@ -414,7 +443,11 @@ pub fn start_folder(inner: &Arc<Inner>, row: FolderRow) -> Result<Arc<FolderRt>>
         need: Mutex::new((0, 0)),
         last_error: Mutex::new(None),
     });
-    inner.folders.write().expect("folders lock").insert(rt.row.folder_id.clone(), rt.clone());
+    inner
+        .folders
+        .write()
+        .expect("folders lock")
+        .insert(rt.row.folder_id.clone(), rt.clone());
     tokio::spawn(scan_loop(inner.clone(), rt.clone()));
     tokio::spawn(crate::sync::puller_loop(inner.clone(), rt.clone()));
     tokio::spawn(watch_loop(inner.clone(), rt.clone()));
@@ -433,7 +466,10 @@ pub fn add_folder(inner: &Arc<Inner>, path: &Path, folder_id: &str, peers: &[Dev
     }
     let home = std::fs::canonicalize(&inner.home.dir).unwrap_or_else(|_| inner.home.dir.clone());
     if path.starts_with(&home) || home.starts_with(&path) {
-        bail!("a shared folder cannot contain, or be inside, the device's home directory {}", home.display());
+        bail!(
+            "a shared folder cannot contain, or be inside, the device's home directory {}",
+            home.display()
+        );
     }
     for f in inner.folder_list() {
         let other = std::fs::canonicalize(&f.root).unwrap_or_else(|_| f.root.clone());
@@ -505,15 +541,29 @@ pub async fn scan_locked(inner: &Arc<Inner>, folder: &Arc<FolderRt>) -> Result<s
     let inner2 = inner.clone();
     let folder_id = folder.row.folder_id.clone();
     let outcome = tokio::task::spawn_blocking(move || {
-        let row = inner2.db.folder(&folder_id)?.ok_or_else(|| anyhow!("folder {folder_id} vanished"))?;
-        scan::scan(&inner2.db, &row, inner2.short_id, &inner2.name, inner2.device_id.as_str(), now_ms())
+        let row = inner2
+            .db
+            .folder(&folder_id)?
+            .ok_or_else(|| anyhow!("folder {folder_id} vanished"))?;
+        scan::scan(
+            &inner2.db,
+            &row,
+            inner2.short_id,
+            &inner2.name,
+            inner2.device_id.as_str(),
+            now_ms(),
+        )
     })
     .await??;
     *folder.last_error.lock().expect("error lock") = None;
     if !outcome.changes.is_empty() {
         let now = now_ms();
-        let deleted: Vec<&str> =
-            outcome.changes.iter().filter(|c| c.kind == scan::ChangeKind::Deleted).map(|c| c.path.as_str()).collect();
+        let deleted: Vec<&str> = outcome
+            .changes
+            .iter()
+            .filter(|c| c.kind == scan::ChangeKind::Deleted)
+            .map(|c| c.path.as_str())
+            .collect();
         if !deleted.is_empty() {
             let fid = folder.row.folder_id.clone();
             inner.db.write(|tx| {
@@ -542,10 +592,10 @@ async fn watch_loop(inner: Arc<Inner>, folder: Arc<FolderRt>) {
     let (tx, mut rx) = mpsc::unbounded_channel();
     let temp = folder.root.join(pathsafe::TEMP_DIR);
     let mut watcher = match notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
-        if let Ok(ev) = res {
-            if ev.paths.iter().any(|p| !p.starts_with(&temp)) {
-                let _ = tx.send(());
-            }
+        if let Ok(ev) = res
+            && ev.paths.iter().any(|p| !p.starts_with(&temp))
+        {
+            let _ = tx.send(());
         }
     }) {
         Ok(w) => w,
@@ -612,16 +662,30 @@ async fn handle_incoming(inner: Arc<Inner>, stream: TcpStream, addr: SocketAddr)
         .map_err(|_| anyhow!("handshake timed out"))??;
     let mut rx = est.receiver(rd);
     let mut tx = est.sender(wr);
-    let first = tokio::time::timeout(HANDSHAKE_TIMEOUT, rx.recv()).await.map_err(|_| anyhow!("no first message"))??;
+    let first = tokio::time::timeout(HANDSHAKE_TIMEOUT, rx.recv())
+        .await
+        .map_err(|_| anyhow!("no first message"))??;
     drop(guard);
     let remote_id = est.remote.device_id();
     let peer = inner.db.peers()?.into_iter().find(|p| p.public_key == est.remote);
     match (peer, first) {
-        (Some(peer), Message::Hello { name, listen_port, folders }) => {
-            run_peer(inner, peer, rx, tx, addr, false, Some((name, listen_port, folders))).await
-        }
+        (
+            Some(peer),
+            Message::Hello {
+                name,
+                listen_port,
+                folders,
+            },
+        ) => run_peer(inner, peer, rx, tx, addr, false, Some((name, listen_port, folders))).await,
         (Some(_), _) => {
-            let _ = tx.send(&Message::PairFailed { reason: "already paired".into() }, None).await;
+            let _ = tx
+                .send(
+                    &Message::PairFailed {
+                        reason: "already paired".into(),
+                    },
+                    None,
+                )
+                .await;
             Err(anyhow!("paired device {remote_id} sent an unexpected first message"))
         }
         (None, Message::PairHello { name, listen_port }) => {
@@ -656,10 +720,10 @@ async fn dial_loop(inner: Arc<Inner>) {
             if let Some(n) = inner.nearby.lock().expect("nearby lock").get(&peer.device_id) {
                 candidates.push(n.addr);
             }
-            if let Some(a) = peer.address.as_deref().and_then(|a| a.parse().ok()) {
-                if !candidates.contains(&a) {
-                    candidates.push(a);
-                }
+            if let Some(a) = peer.address.as_deref().and_then(|a| a.parse().ok())
+                && !candidates.contains(&a)
+            {
+                candidates.push(a);
             }
             if candidates.is_empty() {
                 continue;
@@ -698,7 +762,11 @@ async fn dial(inner: Arc<Inner>, peer: PeerRow, addr: SocketAddr) -> Result<()> 
         .await
         .map_err(|_| anyhow!("handshake timed out"))??;
     if est.remote != peer.public_key {
-        bail!("{addr} answered with another device's key ({}); not {}", est.remote.device_id(), peer.device_id);
+        bail!(
+            "{addr} answered with another device's key ({}); not {}",
+            est.remote.device_id(),
+            peer.device_id
+        );
     }
     let rx = est.receiver(rd);
     let tx = est.sender(wr);
@@ -724,8 +792,15 @@ async fn run_peer(
         }
         None => {
             tx.send(&inner.hello(&peer.device_id), None).await?;
-            match tokio::time::timeout(HANDSHAKE_TIMEOUT, rx.recv()).await.map_err(|_| anyhow!("no Hello"))?? {
-                Message::Hello { name, listen_port, folders } => (name, listen_port, folders),
+            match tokio::time::timeout(HANDSHAKE_TIMEOUT, rx.recv())
+                .await
+                .map_err(|_| anyhow!("no Hello"))??
+            {
+                Message::Hello {
+                    name,
+                    listen_port,
+                    folders,
+                } => (name, listen_port, folders),
                 other => bail!("expected Hello, got {}", other.kind()),
             }
         }
@@ -736,7 +811,11 @@ async fn run_peer(
         conn_id: inner.next_conn.fetch_add(1, Ordering::Relaxed),
         device_id: peer.device_id.clone(),
         remote_addr: addr,
-        dialer: if dialed { inner.device_id.clone() } else { peer.device_id.clone() },
+        dialer: if dialed {
+            inner.device_id.clone()
+        } else {
+            peer.device_id.clone()
+        },
         connected_ms: now_ms(),
         out: out_tx,
         pending: Mutex::new(HashMap::new()),
@@ -867,7 +946,12 @@ async fn reader_loop(inner: &Arc<Inner>, conn: &Arc<PeerConn>, rx: &mut Receiver
                     debug!(peer = %conn.device_id, %folder, "index request for a folder not shared with it");
                 }
             }
-            Message::IndexUpdate { folder, index_id, max_sequence, entries } => {
+            Message::IndexUpdate {
+                folder,
+                index_id,
+                max_sequence,
+                entries,
+            } => {
                 handle_index_update(inner, conn, &folder, index_id, max_sequence, entries)?;
             }
             Message::ChunkRequest { id, folder, hash, len } => {
@@ -922,7 +1006,10 @@ fn handle_hello(inner: &Arc<Inner>, conn: &Arc<PeerConn>, folders: &[FolderAnnou
                 continue;
             }
         };
-        let _ = conn.out.try_send(Message::IndexRequest { folder: a.folder.clone(), since });
+        let _ = conn.out.try_send(Message::IndexRequest {
+            folder: a.folder.clone(),
+            since,
+        });
     }
 }
 
@@ -970,7 +1057,9 @@ fn handle_index_update(
             bail!("refused index entry from {}: {why}", conn.device_id);
         }
     }
-    inner.db.store_remote_entries(&conn.device_id, folder, index_id, max_sequence, &entries)?;
+    inner
+        .db
+        .store_remote_entries(&conn.device_id, folder, index_id, max_sequence, &entries)?;
     if let Some(rt) = inner.folder(folder) {
         rt.wake_puller.notify_one();
     }
@@ -1016,7 +1105,12 @@ async fn push_index(inner: Arc<Inner>, conn: Arc<PeerConn>, folder: Arc<FolderRt
         let filtered: Vec<FileEntry> = entries
             .into_iter()
             .filter(|e| {
-                inner.db.remote_version(&conn.device_id, &folder.row.folder_id, &e.path).ok().flatten().as_ref()
+                inner
+                    .db
+                    .remote_version(&conn.device_id, &folder.row.folder_id, &e.path)
+                    .ok()
+                    .flatten()
+                    .as_ref()
                     != Some(&e.version)
             })
             .collect();
@@ -1043,7 +1137,10 @@ async fn serve_chunk(inner: Arc<Inner>, conn: Arc<PeerConn>, id: u32, folder: St
     };
     let msg = match data {
         Some(data) => {
-            conn.sent_folders.lock().expect("sent lock").insert(folder, Instant::now());
+            conn.sent_folders
+                .lock()
+                .expect("sent lock")
+                .insert(folder, Instant::now());
             Message::ChunkData { id, data }
         }
         None => Message::ChunkMissing { id },
@@ -1116,7 +1213,9 @@ async fn rate_sampler(inner: Arc<Inner>) {
             let dt = now.duration_since(lt).as_secs_f64();
             let entry = rates.entry(c.device_id.clone()).or_default();
             if dt > 0.0 {
-                entry.samples.push_back((ms, (out - lo) as f64 / dt, (inn - li) as f64 / dt));
+                entry
+                    .samples
+                    .push_back((ms, (out - lo) as f64 / dt, (inn - li) as f64 / dt));
                 while entry.samples.len() > 240 {
                     entry.samples.pop_front();
                 }
@@ -1168,7 +1267,11 @@ pub fn open_invitation(inner: &Inner) -> Invitation {
         kind: "invitation-opened".into(),
         device_id: Some(inner.device_id.to_string()),
         device_name: Some(inner.name.clone()),
-        detail: Some(format!("valid {} minutes, {} attempts", pairing::INVITE_TTL_MS / 60_000, pairing::INVITE_ATTEMPTS)),
+        detail: Some(format!(
+            "valid {} minutes, {} attempts",
+            pairing::INVITE_TTL_MS / 60_000,
+            pairing::INVITE_ATTEMPTS
+        )),
         ..Default::default()
     });
     inv
@@ -1181,7 +1284,11 @@ pub fn close_invitation(inner: &Inner) {
 /// Records the local person's decision for a session waiting on it.
 pub fn decide(inner: &Inner, session: u64, accept: bool) -> Result<()> {
     let mut p = inner.pairing.lock().expect("pairing lock");
-    let s = p.sessions.iter_mut().find(|s| s.id == session).ok_or_else(|| anyhow!("no pairing session {session}"))?;
+    let s = p
+        .sessions
+        .iter_mut()
+        .find(|s| s.id == session)
+        .ok_or_else(|| anyhow!("no pairing session {session}"))?;
     if s.phase != PairPhase::AwaitingDecision {
         bail!("pairing session {session} is not waiting for a decision");
     }
@@ -1265,7 +1372,14 @@ async fn inviter_session(
         }
     };
     let Some(code) = code else {
-        let _ = tx.send(&Message::PairFailed { reason: "no open invitation".into() }, None).await;
+        let _ = tx
+            .send(
+                &Message::PairFailed {
+                    reason: "no open invitation".into(),
+                },
+                None,
+            )
+            .await;
         bail!("pairing request from {addr} without an open invitation");
     };
     let session = new_session(&inner, PairRole::Inviter, Some(addr.to_string()));
@@ -1304,13 +1418,19 @@ async fn inviter_session(
                 kind: "pairing-failed".into(),
                 device_id: Some(est.remote.device_id().to_string()),
                 device_name: Some(proto::clean_name(&peer_name)),
-                detail: Some(if exhausted { format!("{e}; invitation closed after too many attempts") } else { e.to_string() }),
+                detail: Some(if exhausted {
+                    format!("{e}; invitation closed after too many attempts")
+                } else {
+                    e.to_string()
+                }),
                 ..Default::default()
             });
             return Err(e.into());
         }
     };
-    let address = verified.peer_listen_port.map(|p| SocketAddr::new(addr.ip(), p).to_string());
+    let address = verified
+        .peer_listen_port
+        .map(|p| SocketAddr::new(addr.ip(), p).to_string());
     let remote = est.remote;
     match finish_pairing(&inner, session, &mut rx, &mut tx, remote, verified, address).await {
         Ok(true) => {
@@ -1385,6 +1505,15 @@ async fn joiner_session(inner: &Arc<Inner>, session: u64, code: &str, addr: Sock
         PairError::Remote(r) => anyhow!("the other device refused: {r}"),
         other => anyhow!(other),
     })?;
-    finish_pairing(inner, session, &mut rx, &mut tx, est.remote, verified, Some(addr.to_string())).await?;
+    finish_pairing(
+        inner,
+        session,
+        &mut rx,
+        &mut tx,
+        est.remote,
+        verified,
+        Some(addr.to_string()),
+    )
+    .await?;
     Ok(())
 }

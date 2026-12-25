@@ -12,7 +12,10 @@ pub fn now_ms() -> i64 {
 
 /// Seconds since the Unix epoch (wall clock).
 pub fn now_secs() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
 }
 
 /// Fills `buf` from the operating system's random source.
@@ -47,7 +50,11 @@ pub fn format_bytes(n: u64) -> String {
         v /= 1024.0;
         unit += 1;
     }
-    if unit == 0 { format!("{n} B") } else { format!("{v:.1} {}", UNITS[unit]) }
+    if unit == 0 {
+        format!("{n} B")
+    } else {
+        format!("{v:.1} {}", UNITS[unit])
+    }
 }
 
 /// Parses a rate or size such as `512KiB`, `2MiB`, `1.5MB`, `800000` or `0` into bytes.
@@ -72,7 +79,11 @@ pub fn parse_bytes(input: &str) -> Option<u64> {
         _ => return None,
     };
     let bytes = value * mult;
-    if bytes > u64::MAX as f64 { None } else { Some(bytes.round() as u64) }
+    if bytes > u64::MAX as f64 {
+        None
+    } else {
+        Some(bytes.round() as u64)
+    }
 }
 
 /// Formats a Unix time in milliseconds as `YYYY-MM-DD HH:MM:SS` UTC.

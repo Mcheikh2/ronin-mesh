@@ -32,7 +32,10 @@ impl PublicKey {
     }
 
     fn digest(&self) -> [u8; 32] {
-        *blake3::Hasher::new_derive_key("ronin-mesh v1 device id").update(&self.0).finalize().as_bytes()
+        *blake3::Hasher::new_derive_key("ronin-mesh v1 device id")
+            .update(&self.0)
+            .finalize()
+            .as_bytes()
     }
 
     pub fn device_id(&self) -> DeviceId {
@@ -54,8 +57,11 @@ impl fmt::Debug for PublicKey {
 impl DeviceId {
     /// Parses a device id typed by a person: case-insensitive, dashes and spaces ignored.
     pub fn parse(input: &str) -> Option<DeviceId> {
-        let s: String =
-            input.chars().filter(|c| !matches!(c, '-' | ' ')).map(|c| c.to_ascii_uppercase()).collect();
+        let s: String = input
+            .chars()
+            .filter(|c| !matches!(c, '-' | ' '))
+            .map(|c| c.to_ascii_uppercase())
+            .collect();
         if s.len() != 24 || !s.chars().all(|c| c.is_ascii_uppercase() || ('2'..='7').contains(&c)) {
             return None;
         }
@@ -68,7 +74,12 @@ impl DeviceId {
 
     /// Grouped form for display: `ABCDEF-GHIJKL-MNOPQR-STUVWX`.
     pub fn grouped(&self) -> String {
-        self.0.as_bytes().chunks(6).map(|c| std::str::from_utf8(c).unwrap_or("")).collect::<Vec<_>>().join("-")
+        self.0
+            .as_bytes()
+            .chunks(6)
+            .map(|c| std::str::from_utf8(c).unwrap_or(""))
+            .collect::<Vec<_>>()
+            .join("-")
     }
 
     /// The first seven characters, used in conflict-copy names.
@@ -105,7 +116,11 @@ impl Identity {
     pub fn generate() -> Result<Identity> {
         let builder = snow::Builder::new(NOISE_PARAMS.parse()?);
         let kp = builder.generate_keypair()?;
-        let private: [u8; 32] = kp.private.as_slice().try_into().map_err(|_| anyhow!("bad key length"))?;
+        let private: [u8; 32] = kp
+            .private
+            .as_slice()
+            .try_into()
+            .map_err(|_| anyhow!("bad key length"))?;
         let public = PublicKey::from_slice(&kp.public).ok_or_else(|| anyhow!("bad key length"))?;
         Ok(Identity { private, public })
     }
@@ -129,7 +144,10 @@ impl Identity {
     /// Writes the key pair to `path`, refusing to replace an existing identity.
     pub fn save_new(&self, path: &Path) -> Result<()> {
         if path.exists() {
-            bail!("{} already exists; refusing to replace a device identity", path.display());
+            bail!(
+                "{} already exists; refusing to replace a device identity",
+                path.display()
+            );
         }
         let text = format!(
             "# Ronin Mesh device identity. Anyone with this file can act as this device.\nprivate = {}\npublic = {}\n",
@@ -172,8 +190,12 @@ impl Identity {
 fn derive_public(private: &[u8; 32]) -> Result<PublicKey> {
     let params: snow::params::NoiseParams = NOISE_PARAMS.parse()?;
     let other = snow::Builder::new(params.clone()).generate_keypair()?;
-    let mut init = snow::Builder::new(params.clone()).local_private_key(private)?.build_initiator()?;
-    let mut resp = snow::Builder::new(params).local_private_key(&other.private)?.build_responder()?;
+    let mut init = snow::Builder::new(params.clone())
+        .local_private_key(private)?
+        .build_initiator()?;
+    let mut resp = snow::Builder::new(params)
+        .local_private_key(&other.private)?
+        .build_responder()?;
     let mut buf = vec![0u8; 1024];
     let mut payload = vec![0u8; 1024];
     let n = init.write_message(&[], &mut buf)?;
@@ -182,7 +204,9 @@ fn derive_public(private: &[u8; 32]) -> Result<PublicKey> {
     init.read_message(&buf[..n], &mut payload)?;
     let n = init.write_message(&[], &mut buf)?;
     resp.read_message(&buf[..n], &mut payload)?;
-    let rs = resp.get_remote_static().ok_or_else(|| anyhow!("no remote static key"))?;
+    let rs = resp
+        .get_remote_static()
+        .ok_or_else(|| anyhow!("no remote static key"))?;
     PublicKey::from_slice(rs).ok_or_else(|| anyhow!("bad key length"))
 }
 

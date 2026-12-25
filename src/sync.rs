@@ -87,7 +87,9 @@ pub async fn read_local_chunk(inner: &Inner, folder: &FolderRt, hash: &[u8; 32],
             if l != len {
                 continue;
             }
-            let Ok(full) = pathsafe::to_local(&root, &path) else { continue };
+            let Ok(full) = pathsafe::to_local(&root, &path) else {
+                continue;
+            };
             let Ok(f) = File::open(&full) else { continue };
             let mut buf = vec![0u8; len as usize];
             if read_exact_at(&f, &mut buf, offset).is_ok() && hash_bytes(&buf) == hash {
@@ -114,13 +116,20 @@ fn rank(a: &FileEntry, b: &FileEntry) -> std::cmp::Ordering {
     match a.version.compare(&b.version) {
         Order::Newer => Greater,
         Order::Older => Less,
-        _ => (!a.deleted, a.modified_ms, a.modified_by, a.hash).cmp(&(!b.deleted, b.modified_ms, b.modified_by, b.hash)),
+        _ => {
+            (!a.deleted, a.modified_ms, a.modified_by, a.hash).cmp(&(!b.deleted, b.modified_ms, b.modified_by, b.hash))
+        }
     }
 }
 
 fn compute_needs(inner: &Inner, folder: &FolderRt) -> Result<Vec<Need>> {
     let fid = &folder.row.folder_id;
-    let local: HashMap<String, FileRow> = inner.db.files(fid)?.into_iter().map(|r| (r.entry.path.clone(), r)).collect();
+    let local: HashMap<String, FileRow> = inner
+        .db
+        .files(fid)?
+        .into_iter()
+        .map(|r| (r.entry.path.clone(), r))
+        .collect();
     let mut by_path: BTreeMap<String, Vec<(DeviceId, FileEntry)>> = BTreeMap::new();
     for (dev, e) in inner.db.remote_entries(fid)? {
         by_path.entry(e.path.clone()).or_default().push((dev, e));
@@ -141,10 +150,18 @@ fn compute_needs(inner: &Inner, folder: &FolderRt) -> Result<Vec<Need>> {
             .filter(|(_, r)| !r.deleted && r.hash == best.hash && r.hash.is_some())
             .map(|(d, _)| d.clone())
             .collect();
-        needs.push(Need { remote: best.clone(), sources });
+        needs.push(Need {
+            remote: best.clone(),
+            sources,
+        });
     }
     // Files to fetch first, deletions last: a rename then reuses the old file's chunks.
-    needs.sort_by(|a, b| a.remote.deleted.cmp(&b.remote.deleted).then(a.remote.path.cmp(&b.remote.path)));
+    needs.sort_by(|a, b| {
+        a.remote
+            .deleted
+            .cmp(&b.remote.deleted)
+            .then(a.remote.path.cmp(&b.remote.path))
+    });
     let files = needs.iter().filter(|n| !n.remote.deleted).count() as u64;
     let bytes = needs.iter().filter(|n| !n.remote.deleted).map(|n| n.remote.size).sum();
     *folder.need.lock().expect("need lock") = (files, bytes);
@@ -231,7 +248,12 @@ fn disk_matches(full: &Path, local: Option<&FileRow>) -> Result<bool> {
 }
 
 fn side(e: &FileEntry) -> Side {
-    Side { deleted: e.deleted, hash: e.hash, modified_ms: e.modified_ms, modified_by: e.modified_by }
+    Side {
+        deleted: e.deleted,
+        hash: e.hash,
+        modified_ms: e.modified_ms,
+        modified_by: e.modified_by,
+    }
 }
 
 /// Handles one need. Returns true when the local index changed.
@@ -346,7 +368,11 @@ async fn apply(
             tx,
             &HistoryEvent {
                 at_ms: now,
-                kind: if had_file { "remote-modify".into() } else { "remote-create".into() },
+                kind: if had_file {
+                    "remote-modify".into()
+                } else {
+                    "remote-create".into()
+                },
                 folder: Some(fid.clone()),
                 path: Some(entry.path.clone()),
                 device_id: dev_id,
@@ -362,10 +388,11 @@ async fn apply(
     })?;
     drop(_g);
     info!(folder = %fid, path = %entry.path, fetched = fetched.fetched, reused = fetched.reused, resumed = fetched.resumed, "applied remote version");
-    if !had_file && conflict::is_copy(&entry.path) {
-        if let Err(e) = note_received_copy(inner, &fid, &entry) {
-            warn!(folder = %fid, path = %entry.path, "listing a received conflict copy: {e:#}");
-        }
+    if !had_file
+        && conflict::is_copy(&entry.path)
+        && let Err(e) = note_received_copy(inner, &fid, &entry)
+    {
+        warn!(folder = %fid, path = %entry.path, "listing a received conflict copy: {e:#}");
     }
     notify_changed(inner, folder);
     Ok(true)
@@ -373,7 +400,9 @@ async fn apply(
 
 /// A conflict copy made on another device: list the conflict here too, so every device shows it.
 fn note_received_copy(inner: &Inner, fid: &str, copy: &FileEntry) -> Result<()> {
-    let Some((original, tag)) = conflict::parse_copy(&copy.path) else { return Ok(()) };
+    let Some((original, tag)) = conflict::parse_copy(&copy.path) else {
+        return Ok(());
+    };
     // The original may arrive after its copy; `conflict_list` fills its details in when shown.
     let (kept_by, kept_ms) = match inner.db.file(fid, &original)?.filter(|f| !f.entry.deleted) {
         Some(orig) => (inner.label(orig.entry.modified_by), orig.entry.modified_ms),
@@ -427,9 +456,17 @@ pub fn conflict_list(inner: &Inner, all: bool) -> Result<Vec<db::ConflictRow>> {
 }
 
 fn transfer_detail(maker: &str, source: &str, size: u64, f: &Fetched) -> String {
-    let mut s = format!("{} file; {} transferred, {} reused", format_bytes(size), format_bytes(f.fetched), format_bytes(f.reused));
+    let mut s = format!(
+        "{} file; {} transferred, {} reused",
+        format_bytes(size),
+        format_bytes(f.fetched),
+        format_bytes(f.reused)
+    );
     if f.resumed > 0 {
-        s.push_str(&format!(", {} already on disk from an interrupted transfer", format_bytes(f.resumed)));
+        s.push_str(&format!(
+            ", {} already on disk from an interrupted transfer",
+            format_bytes(f.resumed)
+        ));
     }
     if maker != source {
         s.push_str(&format!("; changed on {maker}"));
@@ -451,7 +488,9 @@ async fn resolve(inner: &Arc<Inner>, folder: &Arc<FolderRt>, full: &Path, local:
                 return Ok(false);
             }
             let entry = FileEntry { version: merged, ..l };
-            inner.db.write(|tx| db::put_file(tx, &fid, &entry, if entry.deleted { None } else { local_stat }))?;
+            inner
+                .db
+                .write(|tx| db::put_file(tx, &fid, &entry, if entry.deleted { None } else { local_stat }))?;
             drop(_g);
             notify_changed(inner, folder);
             Ok(true)
@@ -473,7 +512,9 @@ async fn resolve(inner: &Arc<Inner>, folder: &Arc<FolderRt>, full: &Path, local:
                         folder: Some(fid.clone()),
                         path: Some(entry.path.clone()),
                         device_name: Some(maker.clone()),
-                        detail: Some(format!("kept the edit made here; the deletion on {maker} lost (an edit beats a deletion)")),
+                        detail: Some(format!(
+                            "kept the edit made here; the deletion on {maker} lost (an edit beats a deletion)"
+                        )),
                         ..Default::default()
                     },
                 )?;
@@ -508,8 +549,21 @@ async fn resolve(inner: &Arc<Inner>, folder: &Arc<FolderRt>, full: &Path, local:
             let copy_full = pathsafe::to_local(&folder.root, &copy_rel).map_err(|e| anyhow!("{copy_rel}: {e}"))?;
             let copy_stat = finalize(&fetched.temp, &copy_full, r.modified_ms)?;
             let copy_entry = new_local_entry(inner, &fid, &copy_rel, r)?;
-            let entry = FileEntry { version: merged, ..l.clone() };
-            record_conflict(inner, &fid, &entry, local_stat, &copy_entry, copy_stat, r.hash, (&l, r), &fetched)?;
+            let entry = FileEntry {
+                version: merged,
+                ..l.clone()
+            };
+            record_conflict(
+                inner,
+                &fid,
+                &entry,
+                local_stat,
+                &copy_entry,
+                copy_stat,
+                r.hash,
+                (&l, r),
+                &fetched,
+            )?;
             drop(_g);
             notify_changed(inner, folder);
             Ok(true)
@@ -537,8 +591,21 @@ async fn resolve(inner: &Arc<Inner>, folder: &Arc<FolderRt>, full: &Path, local:
                 }
             };
             let copy_entry = new_local_entry(inner, &fid, &copy_rel, &l)?;
-            let entry = FileEntry { version: merged, ..r.clone() };
-            record_conflict(inner, &fid, &entry, Some(new_stat), &copy_entry, copy_stat, r.hash, (r, &l), &fetched)?;
+            let entry = FileEntry {
+                version: merged,
+                ..r.clone()
+            };
+            record_conflict(
+                inner,
+                &fid,
+                &entry,
+                Some(new_stat),
+                &copy_entry,
+                copy_stat,
+                r.hash,
+                (r, &l),
+                &fetched,
+            )?;
             drop(_g);
             notify_changed(inner, folder);
             Ok(true)
@@ -614,7 +681,10 @@ fn record_conflict(
 fn free_copy_name(folder: &FolderRt, name: &str) -> String {
     let mut candidate = name.to_string();
     let mut n = 2;
-    while pathsafe::to_local(&folder.root, &candidate).map(|p| p.exists()).unwrap_or(false) {
+    while pathsafe::to_local(&folder.root, &candidate)
+        .map(|p| p.exists())
+        .unwrap_or(false)
+    {
         candidate = match name.rfind('.') {
             Some(i) if i > name.rfind('/').map(|j| j + 1).unwrap_or(0) => format!("{}-{n}{}", &name[..i], &name[i..]),
             _ => format!("{name}-{n}"),
@@ -643,9 +713,14 @@ fn finalize(temp: &Path, dest: &Path, modified_ms: i64) -> io::Result<(u64, i64)
     let when = if modified_ms >= 0 {
         epoch + Duration::from_millis(modified_ms as u64)
     } else {
-        epoch.checked_sub(Duration::from_millis(modified_ms.unsigned_abs())).unwrap_or(epoch)
+        epoch
+            .checked_sub(Duration::from_millis(modified_ms.unsigned_abs()))
+            .unwrap_or(epoch)
     };
-    OpenOptions::new().write(true).open(temp)?.set_times(fs::FileTimes::new().set_modified(when))?;
+    OpenOptions::new()
+        .write(true)
+        .open(temp)?
+        .set_times(fs::FileTimes::new().set_modified(when))?;
     fs::rename(temp, dest)?;
     scan::stat(dest)
 }
@@ -673,7 +748,12 @@ impl Drop for ProgressGuard<'_> {
     }
 }
 
-async fn fetch_from(conns: Vec<Arc<PeerConn>>, folder: String, hash: [u8; 32], len: u32) -> Result<(Vec<u8>, DeviceId)> {
+async fn fetch_from(
+    conns: Vec<Arc<PeerConn>>,
+    folder: String,
+    hash: [u8; 32],
+    len: u32,
+) -> Result<(Vec<u8>, DeviceId)> {
     let mut last = anyhow!("no connected device has this content");
     for c in conns {
         if c.is_closed() {
@@ -689,14 +769,26 @@ async fn fetch_from(conns: Vec<Arc<PeerConn>>, folder: String, hash: [u8; 32], l
 }
 
 /// Assembles `target` in the folder's transfer directory and verifies it.
-async fn download(inner: &Arc<Inner>, folder: &Arc<FolderRt>, target: &FileEntry, sources: &[DeviceId]) -> Result<Fetched> {
+async fn download(
+    inner: &Arc<Inner>,
+    folder: &Arc<FolderRt>,
+    target: &FileEntry,
+    sources: &[DeviceId],
+) -> Result<Fetched> {
     let fid = folder.row.folder_id.clone();
     let hash = target.hash.context("a deletion has no content")?;
     fs::create_dir_all(folder.root.join(TEMP_DIR))?;
     let temp = temp_path(folder, &hash);
     let n = target.chunks.len();
     let acked = inner.db.open_transfer(&fid, &target.path, &hash, n as u32, now_ms())?;
-    let file = Arc::new(OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&temp)?);
+    let file = Arc::new(
+        OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&temp)?,
+    );
     if file.metadata()?.len() != target.size {
         file.set_len(target.size)?;
     }
@@ -719,7 +811,10 @@ async fn download(inner: &Arc<Inner>, folder: &Arc<FolderRt>, target: &FileEntry
             started_ms: now_ms(),
         },
     );
-    let _progress = ProgressGuard { inner, key: key.clone() };
+    let _progress = ProgressGuard {
+        inner,
+        key: key.clone(),
+    };
     let update = |f: &dyn Fn(&mut TransferProgress)| {
         if let Some(p) = inner.transfers.lock().expect("transfers lock").get_mut(&key) {
             f(p);
@@ -787,7 +882,10 @@ async fn download(inner: &Arc<Inner>, folder: &Arc<FolderRt>, target: &FileEntry
         let data = match done_at.get(&h) {
             Some(off) => {
                 let mut buf = vec![0u8; len as usize];
-                read_exact_at(&file, &mut buf, *off).ok().filter(|_| hash_bytes(&buf) == h).map(|_| buf)
+                read_exact_at(&file, &mut buf, *off)
+                    .ok()
+                    .filter(|_| hash_bytes(&buf) == h)
+                    .map(|_| buf)
             }
             None => read_local_chunk(inner, folder, &h, len).await,
         };
@@ -821,13 +919,19 @@ async fn download(inner: &Arc<Inner>, folder: &Arc<FolderRt>, target: &FileEntry
     let mut source = None;
     if !groups.is_empty() {
         if conns.is_empty() {
-            bail!("no connected device has {} ({} still needed)", target.path, format_bytes(target.size - done_bytes));
+            bail!(
+                "no connected device has {} ({} still needed)",
+                target.path,
+                format_bytes(target.size - done_bytes)
+            );
         }
         let mut queue: VecDeque<[u8; 32]> = {
             let mut v: Vec<([u8; 32], usize)> = groups.iter().map(|(h, idx)| (*h, idx[0])).collect();
             v.sort_by_key(|x| x.1);
             v.into_iter().map(|x| x.0).collect()
         };
+        // Each task answers (chunk hash, data, device that sent it).
+        #[allow(clippy::type_complexity)]
         let mut set: JoinSet<Result<([u8; 32], Vec<u8>, DeviceId)>> = JoinSet::new();
         let mut last_ack = Instant::now();
         loop {
@@ -895,7 +999,13 @@ async fn download(inner: &Arc<Inner>, folder: &Arc<FolderRt>, target: &FileEntry
         inner.db.write(|tx| db::finish_transfer(tx, &fid, &hash))?;
         bail!("{} failed verification after assembly; discarded", target.path);
     }
-    Ok(Fetched { temp, fetched, reused, resumed, source })
+    Ok(Fetched {
+        temp,
+        fetched,
+        reused,
+        resumed,
+        source,
+    })
 }
 
 fn flush_acks(inner: &Inner, file: &Arc<File>, fid: &str, hash: &[u8; 32], acks: &mut Vec<u32>) -> Result<()> {
@@ -926,9 +1036,14 @@ pub enum Choice {
 pub async fn resolve_choice(inner: &Arc<Inner>, id: i64, choice: Choice) -> Result<()> {
     let c = inner.db.conflict(id)?.ok_or_else(|| anyhow!("no conflict {id}"))?;
     if c.resolved_ms.is_some() {
-        bail!("conflict {id} is already resolved ({})", c.resolution.unwrap_or_default());
+        bail!(
+            "conflict {id} is already resolved ({})",
+            c.resolution.unwrap_or_default()
+        );
     }
-    let folder = inner.folder(&c.folder).ok_or_else(|| anyhow!("folder {} is not shared here", c.folder))?;
+    let folder = inner
+        .folder(&c.folder)
+        .ok_or_else(|| anyhow!("folder {} is not shared here", c.folder))?;
     let p = pathsafe::to_local(&folder.root, &c.path).map_err(|e| anyhow!("{e}"))?;
     let copy = pathsafe::to_local(&folder.root, &c.copy_path).map_err(|e| anyhow!("{e}"))?;
     let _g = folder.lock.lock().await;

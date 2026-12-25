@@ -69,7 +69,11 @@ pub fn generate_code() -> String {
 
 /// `12345678` -> `1234-5678`.
 pub fn format_code(code: &str) -> String {
-    if code.len() == CODE_DIGITS { format!("{}-{}", &code[..4], &code[4..]) } else { code.to_string() }
+    if code.len() == CODE_DIGITS {
+        format!("{}-{}", &code[..4], &code[4..])
+    } else {
+        code.to_string()
+    }
 }
 
 /// Accepts a code typed with or without spaces and dashes; anything else is refused.
@@ -122,6 +126,7 @@ pub struct Verified {
 
 /// Inviter side. Call after reading the joiner's `PairHello` (passed in as `peer_name` and
 /// `peer_listen_port`) and after checking that an invitation is open.
+#[allow(clippy::too_many_arguments)]
 pub async fn run_inviter<R, W>(
     rx: &mut Receiver<R>,
     tx: &mut Sender<W>,
@@ -142,8 +147,15 @@ where
         &spake2::Identity::new(&local.0),
         &spake2::Identity::new(&session.remote.0),
     );
-    tx.send(&Message::PairStart { name: my_name.to_string(), commitment: commitment(&nonce_i), spake: msg_a }, None)
-        .await?;
+    tx.send(
+        &Message::PairStart {
+            name: my_name.to_string(),
+            commitment: commitment(&nonce_i),
+            spake: msg_a,
+        },
+        None,
+    )
+    .await?;
     let (nonce_j, msg_b, confirm_j) = match rx.recv().await? {
         Message::PairResponse { nonce, spake, confirm } => (nonce, spake, confirm),
         Message::PairFailed { reason } => return Err(PairError::Remote(clean_name(&reason))),
@@ -152,11 +164,29 @@ where
     let k = state.finish(&msg_b).map_err(|_| PairError::Spake)?;
     let key = session_key(&k, &session.handshake_hash);
     if !ct_eq(&confirm_j, &confirmation(&key, b"joiner")) {
-        let _ = tx.send(&Message::PairFailed { reason: "wrong code".into() }, None).await;
+        let _ = tx
+            .send(
+                &Message::PairFailed {
+                    reason: "wrong code".into(),
+                },
+                None,
+            )
+            .await;
         return Err(PairError::WrongCode);
     }
-    tx.send(&Message::PairReveal { nonce: nonce_i, confirm: confirmation(&key, b"inviter") }, None).await?;
-    Ok(Verified { sas: sas(&key, &nonce_i, &nonce_j), peer_name: clean_name(peer_name), peer_listen_port })
+    tx.send(
+        &Message::PairReveal {
+            nonce: nonce_i,
+            confirm: confirmation(&key, b"inviter"),
+        },
+        None,
+    )
+    .await?;
+    Ok(Verified {
+        sas: sas(&key, &nonce_i, &nonce_j),
+        peer_name: clean_name(peer_name),
+        peer_listen_port,
+    })
 }
 
 /// Joiner side: sends `PairHello` and runs the exchange.
@@ -173,9 +203,20 @@ where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
 {
-    tx.send(&Message::PairHello { name: my_name.to_string(), listen_port: my_listen_port }, None).await?;
+    tx.send(
+        &Message::PairHello {
+            name: my_name.to_string(),
+            listen_port: my_listen_port,
+        },
+        None,
+    )
+    .await?;
     let (peer_name, commit, msg_a) = match rx.recv().await? {
-        Message::PairStart { name, commitment, spake } => (name, commitment, spake),
+        Message::PairStart {
+            name,
+            commitment,
+            spake,
+        } => (name, commitment, spake),
         Message::PairFailed { reason } => return Err(PairError::Remote(clean_name(&reason))),
         _ => return Err(PairError::Unexpected("expected PairStart")),
     };
@@ -187,8 +228,15 @@ where
     let k = state.finish(&msg_a).map_err(|_| PairError::Spake)?;
     let key = session_key(&k, &session.handshake_hash);
     let nonce_j = random_bytes::<32>();
-    tx.send(&Message::PairResponse { nonce: nonce_j, spake: msg_b, confirm: confirmation(&key, b"joiner") }, None)
-        .await?;
+    tx.send(
+        &Message::PairResponse {
+            nonce: nonce_j,
+            spake: msg_b,
+            confirm: confirmation(&key, b"joiner"),
+        },
+        None,
+    )
+    .await?;
     let (nonce_i, confirm_i) = match rx.recv().await? {
         Message::PairReveal { nonce, confirm } => (nonce, confirm),
         Message::PairFailed { reason } => return Err(PairError::Remote(clean_name(&reason))),
@@ -200,7 +248,11 @@ where
     if !ct_eq(&confirm_i, &confirmation(&key, b"inviter")) {
         return Err(PairError::BadConfirmation);
     }
-    Ok(Verified { sas: sas(&key, &nonce_i, &nonce_j), peer_name: clean_name(&peer_name), peer_listen_port: None })
+    Ok(Verified {
+        sas: sas(&key, &nonce_i, &nonce_j),
+        peer_name: clean_name(&peer_name),
+        peer_listen_port: None,
+    })
 }
 
 /// Sends the local person's decision as soon as it is made and waits for the other device's.
@@ -239,7 +291,9 @@ where
             }
         }
     };
-    tokio::time::timeout(timeout, work).await.map_err(|_| PairError::Timeout)?
+    tokio::time::timeout(timeout, work)
+        .await
+        .map_err(|_| PairError::Timeout)?
 }
 
 /// An open invitation on the inviting device.
@@ -253,7 +307,12 @@ pub struct Invitation {
 
 impl Invitation {
     pub fn new(now: i64) -> Invitation {
-        Invitation { code: generate_code(), created_ms: now, expires_ms: now + INVITE_TTL_MS, attempts_left: INVITE_ATTEMPTS }
+        Invitation {
+            code: generate_code(),
+            created_ms: now,
+            expires_ms: now + INVITE_TTL_MS,
+            attempts_left: INVITE_ATTEMPTS,
+        }
     }
 
     /// Takes one attempt if the invitation is still open.

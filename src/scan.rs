@@ -50,7 +50,11 @@ pub struct ScanOutcome {
 /// Size and modification time (ns since the Unix epoch) of a file.
 pub fn stat(path: &Path) -> std::io::Result<(u64, i64)> {
     let m = fs::metadata(path)?;
-    let mtime = m.modified()?.duration_since(UNIX_EPOCH).map(|d| d.as_nanos() as i64).unwrap_or(0);
+    let mtime = m
+        .modified()?
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as i64)
+        .unwrap_or(0);
     Ok((m.len(), mtime))
 }
 
@@ -62,7 +66,11 @@ struct Walk {
 }
 
 fn walk(root: &Path) -> Walk {
-    let mut out = Walk { files: Vec::new(), skipped: Vec::new(), unreadable: Vec::new() };
+    let mut out = Walk {
+        files: Vec::new(),
+        skipped: Vec::new(),
+        unreadable: Vec::new(),
+    };
     let mut stack = vec![root.to_path_buf()];
     while let Some(dir) = stack.pop() {
         let rel_dir = pathsafe::from_local(root, &dir).unwrap_or_default();
@@ -83,7 +91,8 @@ fn walk(root: &Path) -> Walk {
                 continue;
             }
             if ft.is_symlink() {
-                out.skipped.push((path.display().to_string(), "symbolic links are not synced".into()));
+                out.skipped
+                    .push((path.display().to_string(), "symbolic links are not synced".into()));
                 continue;
             }
             if ft.is_dir() {
@@ -94,7 +103,10 @@ fn walk(root: &Path) -> Walk {
                 continue;
             }
             let Some(rel) = pathsafe::from_local(root, &path) else {
-                out.skipped.push((path.display().to_string(), "name cannot be synced to other systems".into()));
+                out.skipped.push((
+                    path.display().to_string(),
+                    "name cannot be synced to other systems".into(),
+                ));
                 continue;
             };
             match stat(&path) {
@@ -110,25 +122,39 @@ fn walk(root: &Path) -> Walk {
 pub fn scan(db: &Db, folder: &FolderRow, me: ShortId, me_name: &str, me_id: &str, now_ms: i64) -> Result<ScanOutcome> {
     let root = Path::new(&folder.path);
     if !root.is_dir() {
-        bail!("folder {} is missing or not a directory: {}; nothing was marked deleted", folder.folder_id, folder.path);
+        bail!(
+            "folder {} is missing or not a directory: {}; nothing was marked deleted",
+            folder.folder_id,
+            folder.path
+        );
     }
     let first_scan = folder.sequence == 0;
-    let existing: HashMap<String, FileRow> =
-        db.files(&folder.folder_id)?.into_iter().map(|r| (r.entry.path.clone(), r)).collect();
+    let existing: HashMap<String, FileRow> = db
+        .files(&folder.folder_id)?
+        .into_iter()
+        .map(|r| (r.entry.path.clone(), r))
+        .collect();
     let walked = walk(root);
-    let mut outcome = ScanOutcome { skipped: walked.skipped, ..Default::default() };
+    let mut outcome = ScanOutcome {
+        skipped: walked.skipped,
+        ..Default::default()
+    };
     let mut seen = HashSet::new();
+    // (new entry, local size and modification time if the file exists, kind of change)
+    #[allow(clippy::type_complexity)]
     let mut updates: Vec<(FileEntry, Option<(u64, i64)>, ChangeKind)> = Vec::new();
     let mut touches: Vec<(String, u64, i64)> = Vec::new();
 
     for (rel, full, size, mtime) in walked.files {
         seen.insert(rel.clone());
         let old = existing.get(&rel);
-        if let Some(o) = old {
-            if !o.entry.deleted && o.local_size == Some(size) && o.local_mtime == Some(mtime) {
-                outcome.unchanged += 1;
-                continue;
-            }
+        if let Some(o) = old
+            && !o.entry.deleted
+            && o.local_size == Some(size)
+            && o.local_mtime == Some(mtime)
+        {
+            outcome.unchanged += 1;
+            continue;
         }
         let manifest = match chunker::chunk_file(&full) {
             Ok(m) => m,
@@ -145,12 +171,13 @@ pub fn scan(db: &Db, folder: &FolderRow, me: ShortId, me_name: &str, me_id: &str
                 continue;
             }
         }
-        if let Some(o) = old {
-            if !o.entry.deleted && o.entry.hash == Some(manifest.hash) {
-                touches.push((rel, size, mtime));
-                outcome.unchanged += 1;
-                continue;
-            }
+        if let Some(o) = old
+            && !o.entry.deleted
+            && o.entry.hash == Some(manifest.hash)
+        {
+            touches.push((rel, size, mtime));
+            outcome.unchanged += 1;
+            continue;
         }
         let mut version = old.map(|o| o.entry.version.clone()).unwrap_or_default();
         version.increment(me, now_secs());
@@ -176,7 +203,10 @@ pub fn scan(db: &Db, folder: &FolderRow, me: ShortId, me_name: &str, me_id: &str
         if row.entry.deleted || seen.contains(path) {
             continue;
         }
-        let under_unreadable = walked.unreadable.iter().any(|d| d.is_empty() || path.starts_with(&format!("{d}/")));
+        let under_unreadable = walked
+            .unreadable
+            .iter()
+            .any(|d| d.is_empty() || path.starts_with(&format!("{d}/")));
         if under_unreadable {
             continue;
         }
@@ -247,6 +277,13 @@ pub fn scan(db: &Db, folder: &FolderRow, me: ShortId, me_name: &str, me_id: &str
         }
         Ok(())
     })?;
-    outcome.changes = updates.into_iter().map(|(e, _, kind)| Change { path: e.path, kind, size: e.size }).collect();
+    outcome.changes = updates
+        .into_iter()
+        .map(|(e, _, kind)| Change {
+            path: e.path,
+            kind,
+            size: e.size,
+        })
+        .collect();
     Ok(outcome)
 }

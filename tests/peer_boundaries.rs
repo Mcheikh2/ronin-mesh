@@ -5,6 +5,9 @@
 //! * a paired device cannot write outside the shared folder (hostile paths are refused);
 //! * a paired device cannot plant content that does not match the announced hashes;
 //! * a paired device reads only the folders shared with it, and only chunks of those folders.
+// Each test holds the shared port lock (a std mutex) for its whole body on purpose, awaits included:
+// it only serialises the tests, nothing else takes it.
+#![allow(clippy::await_holding_lock)]
 
 mod common;
 
@@ -44,7 +47,10 @@ type Tx = Sender<OwnedWriteHalf>;
 
 impl Fake {
     fn new(name: &str) -> Fake {
-        Fake { id: Identity::generate().unwrap(), name: name.into() }
+        Fake {
+            id: Identity::generate().unwrap(),
+            name: name.into(),
+        }
     }
 
     fn device_id(&self) -> String {
@@ -66,18 +72,26 @@ impl Fake {
         let (mut rd, mut wr) = stream.into_split();
         let est = noise::initiate(&mut rd, &mut wr, &self.id).await.unwrap();
         let (mut rx, mut tx) = (est.receiver(rd), est.sender(wr));
-        let v = pairing::run_joiner(&mut rx, &mut tx, &est, self.id.public(), &self.name, None, &inv.code).await.unwrap();
+        let v = pairing::run_joiner(&mut rx, &mut tx, &est, self.id.public(), &self.name, None, &inv.code)
+            .await
+            .unwrap();
         let (decide, decision) = oneshot::channel();
         decide.send(true).unwrap();
         let exchange = tokio::spawn(async move {
-            pairing::exchange_decisions(&mut rx, &mut tx, decision, Duration::from_secs(20)).await.unwrap()
+            pairing::exchange_decisions(&mut rx, &mut tx, decision, Duration::from_secs(20))
+                .await
+                .unwrap()
         });
         block(|| {
             let c = node.client();
             let mut id = 0;
             wait_until("the node shows the string", Duration::from_secs(10), || {
                 let p: PairingView = c.get("/api/pair").unwrap();
-                match p.sessions.iter().find(|s| s.phase == "awaiting-decision" && s.local_decision.is_none()) {
+                match p
+                    .sessions
+                    .iter()
+                    .find(|s| s.phase == "awaiting-decision" && s.local_decision.is_none())
+                {
                     Some(s) => {
                         assert_eq!(s.sas.as_deref(), Some(v.sas.as_str()));
                         id = s.id;
@@ -86,7 +100,9 @@ impl Fake {
                     None => false,
                 }
             });
-            let _: Ack = c.post(&format!("/api/pair/{id}/decision"), &json!({ "accept": true })).unwrap();
+            let _: Ack = c
+                .post(&format!("/api/pair/{id}/decision"), &json!({ "accept": true }))
+                .unwrap();
         });
         assert!(exchange.await.unwrap(), "both accepted");
     }
@@ -94,8 +110,21 @@ impl Fake {
     /// Connects as a paired device: sends Hello with `folders`, returns the node's announced folders.
     async fn connect(&self, node: &Node, folders: Vec<FolderAnnounce>) -> (Rx, Tx, Vec<FolderAnnounce>) {
         let (mut rx, mut tx) = self.open(node).await;
-        tx.send(&Message::Hello { name: self.name.clone(), listen_port: None, folders }, None).await.unwrap();
-        let theirs = match tokio::time::timeout(Duration::from_secs(5), rx.recv()).await.unwrap().unwrap() {
+        tx.send(
+            &Message::Hello {
+                name: self.name.clone(),
+                listen_port: None,
+                folders,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        let theirs = match tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .unwrap()
+            .unwrap()
+        {
             Message::Hello { folders, .. } => folders,
             other => panic!("expected Hello, got {other:?}"),
         };
@@ -134,7 +163,11 @@ async fn until(rx: &mut Rx, secs: u64, mut pred: impl FnMut(&Message) -> bool) -
 }
 
 fn announce(folder: &str) -> FolderAnnounce {
-    FolderAnnounce { folder: folder.into(), index_id: 1, max_sequence: 1 }
+    FolderAnnounce {
+        folder: folder.into(),
+        index_id: 1,
+        max_sequence: 1,
+    }
 }
 
 fn start(name: &str) -> (std::path::PathBuf, Node) {
@@ -154,15 +187,41 @@ async fn an_unpaired_device_gets_nothing() {
 
     // Speaking as if paired: the node closes the connection without a word.
     let (mut rx, mut tx) = stranger.open(&node).await;
-    tx.send(&Message::Hello { name: "stranger".into(), listen_port: None, folders: vec![announce("docs")] }, None)
-        .await
-        .unwrap();
-    let _ = tx.send(&Message::IndexRequest { folder: "docs".into(), since: 0 }, None).await;
-    assert!(until(&mut rx, 5, |_| true).await.is_none(), "a stranger must receive nothing");
+    tx.send(
+        &Message::Hello {
+            name: "stranger".into(),
+            listen_port: None,
+            folders: vec![announce("docs")],
+        },
+        None,
+    )
+    .await
+    .unwrap();
+    let _ = tx
+        .send(
+            &Message::IndexRequest {
+                folder: "docs".into(),
+                since: 0,
+            },
+            None,
+        )
+        .await;
+    assert!(
+        until(&mut rx, 5, |_| true).await.is_none(),
+        "a stranger must receive nothing"
+    );
 
     // Asking to pair without an open invitation: refused.
     let (mut rx, mut tx) = stranger.open(&node).await;
-    tx.send(&Message::PairHello { name: "stranger".into(), listen_port: None }, None).await.unwrap();
+    tx.send(
+        &Message::PairHello {
+            name: "stranger".into(),
+            listen_port: None,
+        },
+        None,
+    )
+    .await
+    .unwrap();
     match until(&mut rx, 5, |_| true).await {
         Some(Message::PairFailed { reason }) => assert!(reason.contains("invitation"), "{reason}"),
         other => panic!("expected PairFailed, got {other:?}"),
@@ -208,26 +267,56 @@ async fn hostile_paths_from_a_paired_device_are_refused() {
         let req = until(&mut rx, 5, |m| matches!(m, Message::IndexRequest { .. })).await;
         assert!(req.is_some(), "the node asks for mallory's index");
         let entry = mallory.entry(path, b"pwned\n");
-        tx.send(&Message::IndexUpdate { folder: "docs".into(), index_id: 1, max_sequence: 1, entries: vec![entry] }, None)
-            .await
-            .unwrap();
+        tx.send(
+            &Message::IndexUpdate {
+                folder: "docs".into(),
+                index_id: 1,
+                max_sequence: 1,
+                entries: vec![entry],
+            },
+            None,
+        )
+        .await
+        .unwrap();
         // The node drops the connection.
-        assert!(until(&mut rx, 5, |m| matches!(m, Message::ChunkRequest { .. })).await.is_none(), "{path:?} was accepted");
+        assert!(
+            until(&mut rx, 5, |m| matches!(m, Message::ChunkRequest { .. }))
+                .await
+                .is_none(),
+            "{path:?} was accepted"
+        );
     }
-    let refused = block(|| node.history()).into_iter().filter(|e| e.kind == "index-refused").count();
+    let refused = block(|| node.history())
+        .into_iter()
+        .filter(|e| e.kind == "index-refused")
+        .count();
     assert_eq!(refused, hostile.len(), "every hostile path is recorded");
     assert!(!dir.join("escape.txt").exists());
     assert!(!dir.join("target-home").join("escape.txt").exists());
     assert_eq!(node.files(), vec!["existing.txt".to_string()]);
     // Entries whose chunk list does not add up are refused too.
     let (mut rx, mut tx, _) = mallory.connect(&node, vec![announce("docs")]).await;
-    until(&mut rx, 5, |m| matches!(m, Message::IndexRequest { .. })).await.unwrap();
-    let mut lying = mallory.entry("liar.txt", b"twelve bytes");
-    lying.size = 1 << 40;
-    tx.send(&Message::IndexUpdate { folder: "docs".into(), index_id: 1, max_sequence: 1, entries: vec![lying] }, None)
+    until(&mut rx, 5, |m| matches!(m, Message::IndexRequest { .. }))
         .await
         .unwrap();
-    assert!(until(&mut rx, 5, |m| matches!(m, Message::ChunkRequest { .. })).await.is_none());
+    let mut lying = mallory.entry("liar.txt", b"twelve bytes");
+    lying.size = 1 << 40;
+    tx.send(
+        &Message::IndexUpdate {
+            folder: "docs".into(),
+            index_id: 1,
+            max_sequence: 1,
+            entries: vec![lying],
+        },
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(
+        until(&mut rx, 5, |m| matches!(m, Message::ChunkRequest { .. }))
+            .await
+            .is_none()
+    );
     node.stop();
 }
 
@@ -242,13 +331,28 @@ async fn forged_chunks_are_refused_and_real_ones_accepted() {
     let entry = mallory.entry("gift.bin", &content);
     let pieces: HashMap<[u8; 32], Vec<u8>> = {
         let offs = chunker::offsets(&entry.chunks);
-        entry.chunks.iter().zip(offs).map(|(c, o): (&ChunkRef, u64)| (c.hash, content[o as usize..o as usize + c.len as usize].to_vec())).collect()
+        entry
+            .chunks
+            .iter()
+            .zip(offs)
+            .map(|(c, o): (&ChunkRef, u64)| (c.hash, content[o as usize..o as usize + c.len as usize].to_vec()))
+            .collect()
     };
     let (mut rx, mut tx, _) = mallory.connect(&node, vec![announce("docs")]).await;
-    until(&mut rx, 5, |m| matches!(m, Message::IndexRequest { .. })).await.unwrap();
-    tx.send(&Message::IndexUpdate { folder: "docs".into(), index_id: 1, max_sequence: 1, entries: vec![entry.clone()] }, None)
+    until(&mut rx, 5, |m| matches!(m, Message::IndexRequest { .. }))
         .await
         .unwrap();
+    tx.send(
+        &Message::IndexUpdate {
+            folder: "docs".into(),
+            index_id: 1,
+            max_sequence: 1,
+            entries: vec![entry.clone()],
+        },
+        None,
+    )
+    .await
+    .unwrap();
     // First round: answer every chunk request with bytes of the right length but the wrong content.
     let mut forged = 0;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
@@ -256,7 +360,15 @@ async fn forged_chunks_are_refused_and_real_ones_accepted() {
         match tokio::time::timeout_at(deadline, rx.recv()).await {
             Ok(Ok(Message::ChunkRequest { id, len, .. })) => {
                 forged += 1;
-                tx.send(&Message::ChunkData { id, data: vec![0x41; len as usize] }, None).await.unwrap();
+                tx.send(
+                    &Message::ChunkData {
+                        id,
+                        data: vec![0x41; len as usize],
+                    },
+                    None,
+                )
+                .await
+                .unwrap();
             }
             Ok(Ok(Message::Ping)) => {
                 tx.send(&Message::Pong, None).await.unwrap();
@@ -267,7 +379,10 @@ async fn forged_chunks_are_refused_and_real_ones_accepted() {
         }
     }
     assert!(forged > 0, "the node asked for chunks");
-    assert!(node.read("gift.bin").is_none(), "forged content must never reach the folder");
+    assert!(
+        node.read("gift.bin").is_none(),
+        "forged content must never reach the folder"
+    );
     // Then answer honestly: the node retries and accepts.
     let honest = tokio::spawn(async move {
         loop {
@@ -290,7 +405,9 @@ async fn forged_chunks_are_refused_and_real_ones_accepted() {
         }
     });
     block(|| {
-        wait_until("the real content arrives", Duration::from_secs(60), || node.read("gift.bin").as_deref() == Some(&content[..]))
+        wait_until("the real content arrives", Duration::from_secs(60), || {
+            node.read("gift.bin").as_deref() == Some(&content[..])
+        })
     });
     honest.abort();
     node.stop();
@@ -316,7 +433,10 @@ async fn a_device_reads_only_the_folders_shared_with_it() {
         node.add_folder("public");
         let _: serde_json::Value = node
             .client()
-            .post("/api/folders", &json!({ "path": private_dir.to_str().unwrap(), "id": "private", "peers": [friend.device_id()] }))
+            .post(
+                "/api/folders",
+                &json!({ "path": private_dir.to_str().unwrap(), "id": "private", "peers": [friend.device_id()] }),
+            )
             .unwrap();
         wait_until("the private folder is indexed", Duration::from_secs(20), || {
             node.state().folders.iter().any(|f| f.id == "private" && f.files == 1)
@@ -324,14 +444,32 @@ async fn a_device_reads_only_the_folders_shared_with_it() {
     });
     let secret_chunk = chunker::chunk_bytes(&secret).chunks[0];
 
-    let (mut rx, mut tx, announced) = mallory.connect(&node, vec![announce("public"), announce("private")]).await;
+    let (mut rx, mut tx, announced) = mallory
+        .connect(&node, vec![announce("public"), announce("private")])
+        .await;
     let names: Vec<_> = announced.iter().map(|f| f.folder.as_str()).collect();
     assert_eq!(names, vec!["public"], "mallory is not told about the private folder");
-    tx.send(&Message::IndexRequest { folder: "private".into(), since: 0 }, None).await.unwrap();
+    tx.send(
+        &Message::IndexRequest {
+            folder: "private".into(),
+            since: 0,
+        },
+        None,
+    )
+    .await
+    .unwrap();
     for (id, folder) in [(1u32, "private"), (2, "public")] {
-        tx.send(&Message::ChunkRequest { id, folder: folder.into(), hash: secret_chunk.hash, len: secret_chunk.len }, None)
-            .await
-            .unwrap();
+        tx.send(
+            &Message::ChunkRequest {
+                id,
+                folder: folder.into(),
+                hash: secret_chunk.hash,
+                len: secret_chunk.len,
+            },
+            None,
+        )
+        .await
+        .unwrap();
     }
     let mut answers = HashMap::new();
     let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
@@ -347,16 +485,36 @@ async fn a_device_reads_only_the_folders_shared_with_it() {
             _ => {}
         }
     }
-    assert_eq!(answers.get(&1), Some(&"missing"), "private chunk through the private folder");
-    assert_eq!(answers.get(&2), Some(&"missing"), "private chunk through the public folder");
+    assert_eq!(
+        answers.get(&1),
+        Some(&"missing"),
+        "private chunk through the private folder"
+    );
+    assert_eq!(
+        answers.get(&2),
+        Some(&"missing"),
+        "private chunk through the public folder"
+    );
 
     // The friend can read it.
     let (mut rx, mut tx, announced) = friend.connect(&node, vec![announce("private")]).await;
     assert!(announced.iter().any(|f| f.folder == "private"));
-    tx.send(&Message::ChunkRequest { id: 7, folder: "private".into(), hash: secret_chunk.hash, len: secret_chunk.len }, None)
-        .await
-        .unwrap();
-    match until(&mut rx, 5, |m| matches!(m, Message::ChunkData { id: 7, .. } | Message::ChunkMissing { id: 7 })).await {
+    tx.send(
+        &Message::ChunkRequest {
+            id: 7,
+            folder: "private".into(),
+            hash: secret_chunk.hash,
+            len: secret_chunk.len,
+        },
+        None,
+    )
+    .await
+    .unwrap();
+    match until(&mut rx, 5, |m| {
+        matches!(m, Message::ChunkData { id: 7, .. } | Message::ChunkMissing { id: 7 })
+    })
+    .await
+    {
         Some(Message::ChunkData { data, .. }) => assert_eq!(chunker::hash_bytes(&data), secret_chunk.hash),
         other => panic!("the friend should get the chunk, got {other:?}"),
     }

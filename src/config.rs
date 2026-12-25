@@ -75,7 +75,10 @@ pub struct Config {
 impl Config {
     pub fn validate(&self) -> Result<()> {
         if !self.ui.ip().is_loopback() {
-            bail!("ui = {} is refused: the API and web UI only listen on a loopback address", self.ui);
+            bail!(
+                "ui = {} is refused: the API and web UI only listen on a loopback address",
+                self.ui
+            );
         }
         if self.name.trim().is_empty() || self.name.len() > crate::proto::MAX_NAME {
             bail!("name must be 1 to {} bytes", crate::proto::MAX_NAME);
@@ -99,17 +102,21 @@ impl Home {
         if let Some(p) = arg {
             return Ok(Home { dir: absolute(p)? });
         }
-        if let Ok(p) = std::env::var("RONIN_MESH_HOME") {
-            if !p.is_empty() {
-                return Ok(Home { dir: absolute(Path::new(&p))? });
-            }
+        if let Ok(p) = std::env::var("RONIN_MESH_HOME")
+            && !p.is_empty()
+        {
+            return Ok(Home {
+                dir: absolute(Path::new(&p))?,
+            });
         }
         let base = std::env::var_os("LOCALAPPDATA")
             .map(PathBuf::from)
             .or_else(|| std::env::var_os("XDG_DATA_HOME").map(PathBuf::from))
             .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local").join("share")))
             .context("no home directory: pass --home or set RONIN_MESH_HOME")?;
-        Ok(Home { dir: base.join("RoninMesh") })
+        Ok(Home {
+            dir: base.join("RoninMesh"),
+        })
     }
 
     pub fn config_path(&self) -> PathBuf {
@@ -151,7 +158,11 @@ impl Home {
 }
 
 fn absolute(p: &Path) -> Result<PathBuf> {
-    if p.is_absolute() { Ok(p.to_path_buf()) } else { Ok(std::env::current_dir()?.join(p)) }
+    if p.is_absolute() {
+        Ok(p.to_path_buf())
+    } else {
+        Ok(std::env::current_dir()?.join(p))
+    }
 }
 
 #[cfg(test)]

@@ -38,7 +38,10 @@ pub fn exe() -> &'static str {
 
 /// A fresh scratch directory for one test.
 pub fn scratch(name: &str) -> PathBuf {
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join(".scratch").join("e2e").join(name);
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join(".scratch")
+        .join("e2e")
+        .join(name);
     if dir.exists() {
         fs::remove_dir_all(&dir).unwrap_or_else(|e| panic!("cleaning {}: {e}", dir.display()));
     }
@@ -119,13 +122,29 @@ impl Node {
         ];
         args.extend_from_slice(extra);
         let out = Command::new(exe()).args(&args).output().unwrap();
-        assert!(out.status.success(), "init {name} failed: {}", String::from_utf8_lossy(&out.stderr));
-        Node { name: name.into(), index, log: dir.join(format!("{name}.log")), home, data, child: None, ready_ms: None }
+        assert!(
+            out.status.success(),
+            "init {name} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        Node {
+            name: name.into(),
+            index,
+            log: dir.join(format!("{name}.log")),
+            home,
+            data,
+            child: None,
+            ready_ms: None,
+        }
     }
 
     pub fn start(&mut self) {
         assert!(self.child.is_none(), "{} already running", self.name);
-        let log = fs::OpenOptions::new().create(true).append(true).open(&self.log).unwrap();
+        let log = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.log)
+            .unwrap();
         let mut child = Command::new(exe())
             .args(["--home", self.home.to_str().unwrap(), "daemon"])
             .env("RONIN_MESH_LOG", "info,ronin_mesh=debug")
@@ -153,8 +172,16 @@ impl Node {
             let _ = child.kill();
             panic!("{} did not start; see {}", self.name, self.log.display())
         });
-        assert!(first.contains("ready in"), "{}: unexpected first line {first:?}", self.name);
-        self.ready_ms = first.split("ready in ").nth(1).and_then(|r| r.split(' ').next()).and_then(|n| n.parse().ok());
+        assert!(
+            first.contains("ready in"),
+            "{}: unexpected first line {first:?}",
+            self.name
+        );
+        self.ready_ms = first
+            .split("ready in ")
+            .nth(1)
+            .and_then(|r| r.split(' ').next())
+            .and_then(|n| n.parse().ok());
         self.child = Some(child);
     }
 
@@ -196,7 +223,10 @@ impl Node {
     }
 
     pub fn token(&self) -> String {
-        fs::read_to_string(self.home.join("api.token")).unwrap().trim().to_string()
+        fs::read_to_string(self.home.join("api.token"))
+            .unwrap()
+            .trim()
+            .to_string()
     }
 
     pub fn state(&self) -> StateView {
@@ -214,12 +244,18 @@ impl Node {
     pub fn add_folder(&self, id: &str) {
         let _: serde_json::Value = self
             .client()
-            .post("/api/folders", &json!({ "path": self.data.to_str().unwrap(), "id": id }))
+            .post(
+                "/api/folders",
+                &json!({ "path": self.data.to_str().unwrap(), "id": id }),
+            )
             .unwrap();
     }
 
     pub fn set_limit(&self, bytes_per_sec: u64, peer: Option<&str>) {
-        let _: Ack = self.client().post("/api/limit", &json!({ "bytes_per_sec": bytes_per_sec, "peer": peer })).unwrap();
+        let _: Ack = self
+            .client()
+            .post("/api/limit", &json!({ "bytes_per_sec": bytes_per_sec, "peer": peer }))
+            .unwrap();
     }
 
     pub fn device_id(&self) -> String {
@@ -247,7 +283,9 @@ impl Node {
 
     /// Newest history event of `kind` for `path`.
     pub fn event(&self, kind: &str, path: &str) -> Option<HistoryEvent> {
-        self.history().into_iter().find(|e| e.kind == kind && e.path.as_deref() == Some(path))
+        self.history()
+            .into_iter()
+            .find(|e| e.kind == kind && e.path.as_deref() == Some(path))
     }
 
     pub fn in_sync(&self, folder: &str) -> bool {
@@ -290,34 +328,67 @@ pub fn pair(a: &Node, b: &Node) {
     let cb = b.client();
     let inv: InvitationView = ca.post("/api/pair/invite", &json!({})).unwrap();
     let j: JoinResponse = cb
-        .post("/api/pair/join", &JoinRequest { code: inv.formatted.clone(), address: Some(a.sync_addr()), device_id: None })
+        .post(
+            "/api/pair/join",
+            &JoinRequest {
+                code: inv.formatted.clone(),
+                address: Some(a.sync_addr()),
+                device_id: None,
+            },
+        )
         .unwrap();
     let mut a_session = None;
-    wait_until("both devices show an authentication string", Duration::from_secs(15), || {
-        let va: PairingView = ca.get("/api/pair").unwrap();
-        let vb: PairingView = cb.get("/api/pair").unwrap();
-        let sa = va.sessions.iter().find(|s| s.phase == "awaiting-decision" && s.local_decision.is_none());
-        let sb = vb.sessions.iter().find(|s| s.id == j.session && s.phase == "awaiting-decision");
-        if let (Some(sa), Some(sb)) = (sa, sb) {
-            assert_eq!(sa.sas, sb.sas, "the two devices must show the same string");
-            a_session = Some(sa.id);
-            true
-        } else {
-            false
-        }
-    });
-    let _: Ack = ca.post(&format!("/api/pair/{}/decision", a_session.unwrap()), &DecisionRequest { accept: true }).unwrap();
-    let _: Ack = cb.post(&format!("/api/pair/{}/decision", j.session), &DecisionRequest { accept: true }).unwrap();
-    wait_until(&format!("{} and {} connected", a.name, b.name), Duration::from_secs(20), || {
-        a.connected_to(b) && b.connected_to(a)
-    });
+    wait_until(
+        "both devices show an authentication string",
+        Duration::from_secs(15),
+        || {
+            let va: PairingView = ca.get("/api/pair").unwrap();
+            let vb: PairingView = cb.get("/api/pair").unwrap();
+            let sa = va
+                .sessions
+                .iter()
+                .find(|s| s.phase == "awaiting-decision" && s.local_decision.is_none());
+            let sb = vb
+                .sessions
+                .iter()
+                .find(|s| s.id == j.session && s.phase == "awaiting-decision");
+            if let (Some(sa), Some(sb)) = (sa, sb) {
+                assert_eq!(sa.sas, sb.sas, "the two devices must show the same string");
+                a_session = Some(sa.id);
+                true
+            } else {
+                false
+            }
+        },
+    );
+    let _: Ack = ca
+        .post(
+            &format!("/api/pair/{}/decision", a_session.unwrap()),
+            &DecisionRequest { accept: true },
+        )
+        .unwrap();
+    let _: Ack = cb
+        .post(
+            &format!("/api/pair/{}/decision", j.session),
+            &DecisionRequest { accept: true },
+        )
+        .unwrap();
+    wait_until(
+        &format!("{} and {} connected", a.name, b.name),
+        Duration::from_secs(20),
+        || a.connected_to(b) && b.connected_to(a),
+    );
 }
 
 /// Peak working set of a running process in bytes (Windows: PowerShell; elsewhere /proc VmHWM).
 pub fn peak_memory(pid: u32) -> Option<u64> {
     if cfg!(windows) {
         let out = Command::new("powershell")
-            .args(["-NoProfile", "-Command", &format!("(Get-Process -Id {pid}).PeakWorkingSet64")])
+            .args([
+                "-NoProfile",
+                "-Command",
+                &format!("(Get-Process -Id {pid}).PeakWorkingSet64"),
+            ])
             .output()
             .ok()?;
         String::from_utf8_lossy(&out.stdout).trim().parse().ok()
@@ -332,7 +403,10 @@ pub fn peak_memory(pid: u32) -> Option<u64> {
 /// Appends a line to `.scratch/e2e/measurements.txt` and prints it.
 pub fn record(line: &str) {
     println!("MEASURE {line}");
-    let p = Path::new(env!("CARGO_MANIFEST_DIR")).join(".scratch").join("e2e").join("measurements.txt");
+    let p = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join(".scratch")
+        .join("e2e")
+        .join("measurements.txt");
     fs::create_dir_all(p.parent().unwrap()).unwrap();
     let mut f = fs::OpenOptions::new().create(true).append(true).open(p).unwrap();
     let _ = writeln!(f, "{line}");

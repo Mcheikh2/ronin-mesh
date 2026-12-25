@@ -55,7 +55,11 @@ pub fn decode(bytes: &[u8]) -> Option<Beacon> {
     if b.port == 0 {
         return None;
     }
-    Some(Beacon { device_id: id.as_str().to_string(), name: clean_name(&b.name), ..b })
+    Some(Beacon {
+        device_id: id.as_str().to_string(),
+        name: clean_name(&b.name),
+        ..b
+    })
 }
 
 /// A device seen on the network.
@@ -77,7 +81,10 @@ pub struct NearbyTable {
 
 impl NearbyTable {
     pub fn new(ttl_ms: i64) -> Self {
-        NearbyTable { entries: HashMap::new(), ttl_ms }
+        NearbyTable {
+            entries: HashMap::new(),
+            ttl_ms,
+        }
     }
 
     /// Records a beacon that arrived from `from`. The address used is the sender's IP with the port the
@@ -90,7 +97,13 @@ impl NearbyTable {
         let addr = SocketAddr::new(from.ip(), beacon.port);
         self.entries.insert(
             id.clone(),
-            Nearby { device_id: id.clone(), name: beacon.name.clone(), addr, pairing_open: beacon.pairing_open, last_seen_ms: now_ms },
+            Nearby {
+                device_id: id.clone(),
+                name: beacon.name.clone(),
+                addr,
+                pairing_open: beacon.pairing_open,
+                last_seen_ms: now_ms,
+            },
         );
         Some(id)
     }
@@ -112,9 +125,14 @@ impl NearbyTable {
 }
 
 /// In-process beacon hub for tests: every endpoint receives what the others send.
+/// A datagram and the address it came from.
+type Datagram = (Vec<u8>, SocketAddr);
+/// Every endpoint of the hub: its address and where its datagrams go.
+type Endpoints = Vec<(SocketAddr, mpsc::UnboundedSender<Datagram>)>;
+
 #[derive(Clone, Default)]
 pub struct MemoryHub {
-    endpoints: Arc<std::sync::Mutex<Vec<(SocketAddr, mpsc::UnboundedSender<(Vec<u8>, SocketAddr)>)>>>,
+    endpoints: Arc<std::sync::Mutex<Endpoints>>,
 }
 
 pub struct MemoryEndpoint {
@@ -127,13 +145,23 @@ impl MemoryHub {
     pub fn endpoint(&self, addr: SocketAddr) -> MemoryEndpoint {
         let (tx, rx) = mpsc::unbounded_channel();
         self.endpoints.lock().expect("hub lock").push((addr, tx));
-        MemoryEndpoint { hub: self.clone(), addr, rx: Mutex::new(rx) }
+        MemoryEndpoint {
+            hub: self.clone(),
+            addr,
+            rx: Mutex::new(rx),
+        }
     }
 }
 
 pub enum Transport {
-    Loopback { socket: UdpSocket, targets: Vec<SocketAddr> },
-    Lan { socket: UdpSocket, group: SocketAddrV4 },
+    Loopback {
+        socket: UdpSocket,
+        targets: Vec<SocketAddr>,
+    },
+    Lan {
+        socket: UdpSocket,
+        group: SocketAddrV4,
+    },
     Memory(MemoryEndpoint),
 }
 
@@ -155,7 +183,10 @@ impl Transport {
         socket.join_multicast_v4(LAN_GROUP, Ipv4Addr::UNSPECIFIED)?;
         socket.set_multicast_ttl_v4(1)?;
         socket.set_multicast_loop_v4(false)?;
-        Ok(Transport::Lan { socket, group: SocketAddrV4::new(LAN_GROUP, port) })
+        Ok(Transport::Lan {
+            socket,
+            group: SocketAddrV4::new(LAN_GROUP, port),
+        })
     }
 
     pub async fn send(&self, data: &[u8]) -> std::io::Result<()> {
@@ -206,7 +237,12 @@ mod tests {
     use crate::ids::PublicKey;
 
     fn beacon(seed: u8, port: u16) -> Beacon {
-        Beacon { device_id: PublicKey([seed; 32]).device_id().to_string(), name: format!("dev{seed}"), port, pairing_open: false }
+        Beacon {
+            device_id: PublicKey([seed; 32]).device_id().to_string(),
+            name: format!("dev{seed}"),
+            port,
+            pairing_open: false,
+        }
     }
 
     #[test]
@@ -216,11 +252,21 @@ mod tests {
         assert_eq!(decode(b"XMESH1garbage"), None);
         assert_eq!(decode(&[MAGIC.as_slice(), &[0xff; 20]].concat()), None);
         assert_eq!(decode(&encode(&Beacon { port: 0, ..b.clone() })), None);
-        assert_eq!(decode(&encode(&Beacon { device_id: "nope".into(), ..b.clone() })), None);
+        assert_eq!(
+            decode(&encode(&Beacon {
+                device_id: "nope".into(),
+                ..b.clone()
+            })),
+            None
+        );
         let mut big = encode(&b);
         big.resize(MAX_BEACON + 1, 0);
         assert_eq!(decode(&big), None);
-        let named = decode(&encode(&Beacon { name: "evil\u{1b}[2J name".into(), ..b })).unwrap();
+        let named = decode(&encode(&Beacon {
+            name: "evil\u{1b}[2J name".into(),
+            ..b
+        }))
+        .unwrap();
         assert_eq!(named.name, "evil[2J name");
     }
 
@@ -231,7 +277,10 @@ mod tests {
         let from: SocketAddr = "127.0.0.1:50000".parse().unwrap();
         let id = t.observe(&beacon(1, 47224), from, 1_000, &me).unwrap();
         assert_eq!(t.get(&id).unwrap().addr, "127.0.0.1:47224".parse().unwrap());
-        let own = Beacon { device_id: me.to_string(), ..beacon(9, 1) };
+        let own = Beacon {
+            device_id: me.to_string(),
+            ..beacon(9, 1)
+        };
         assert_eq!(t.observe(&own, from, 1_000, &me), None);
         t.expire(15_999);
         assert_eq!(t.list().len(), 1);

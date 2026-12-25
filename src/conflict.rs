@@ -40,8 +40,12 @@ pub fn decide(local: &Side, remote: &Side) -> Outcome {
         return Outcome::Merge;
     }
     match rank(local, remote) {
-        Ordering::Less => Outcome::RemoteWins { copy_local: !local.deleted },
-        _ => Outcome::LocalWins { copy_remote: !remote.deleted },
+        Ordering::Less => Outcome::RemoteWins {
+            copy_local: !local.deleted,
+        },
+        _ => Outcome::LocalWins {
+            copy_remote: !remote.deleted,
+        },
     }
 }
 
@@ -67,7 +71,10 @@ pub fn copy_name(rel_path: &str, modified_ms: i64, device: ShortId) -> String {
 
 /// True for names made by `copy_name`.
 pub fn is_copy(rel_path: &str) -> bool {
-    rel_path.rsplit('/').next().is_some_and(|f| f.contains(".sync-conflict-"))
+    rel_path
+        .rsplit('/')
+        .next()
+        .is_some_and(|f| f.contains(".sync-conflict-"))
 }
 
 /// For a name made by `copy_name` (possibly with a `-N` counter before the extension): the original
@@ -80,13 +87,15 @@ pub fn parse_copy(rel_path: &str) -> Option<(String, String)> {
     };
     let at = file.rfind(MARK)?;
     let stem = &file[..at];
-    let rest = file[at + MARK.len()..].as_bytes();
+    let rest = &file.as_bytes()[at + MARK.len()..];
     let stamp_ok = rest.len() >= 23
         && rest[..8].iter().all(u8::is_ascii_digit)
         && rest[8] == b'-'
         && rest[9..15].iter().all(u8::is_ascii_digit)
         && rest[15] == b'-'
-        && rest[16..23].iter().all(|c| c.is_ascii_uppercase() || (b'2'..=b'7').contains(c));
+        && rest[16..23]
+            .iter()
+            .all(|c| c.is_ascii_uppercase() || (b'2'..=b'7').contains(c));
     if !stamp_ok || stem.is_empty() {
         return None;
     }
@@ -109,7 +118,12 @@ mod tests {
     use super::*;
 
     fn side(deleted: bool, hash: u8, ms: i64, by: u64) -> Side {
-        Side { deleted, hash: (!deleted).then_some([hash; 32]), modified_ms: ms, modified_by: by }
+        Side {
+            deleted,
+            hash: (!deleted).then_some([hash; 32]),
+            modified_ms: ms,
+            modified_by: by,
+        }
     }
 
     #[test]
@@ -149,10 +163,22 @@ mod tests {
     fn copy_names_keep_folder_and_extension() {
         let ms = 1_767_225_600_000; // 2026-01-01 00:00:00 UTC
         let tag = short_tag(77);
-        assert_eq!(copy_name("notes.txt", ms, 77), format!("notes.sync-conflict-20260101-000000-{tag}.txt"));
-        assert_eq!(copy_name("a/b/archive.tar.gz", ms, 77), format!("a/b/archive.tar.sync-conflict-20260101-000000-{tag}.gz"));
-        assert_eq!(copy_name("Makefile", ms, 77), format!("Makefile.sync-conflict-20260101-000000-{tag}"));
-        assert_eq!(copy_name("x/.bashrc", ms, 77), format!("x/.bashrc.sync-conflict-20260101-000000-{tag}"));
+        assert_eq!(
+            copy_name("notes.txt", ms, 77),
+            format!("notes.sync-conflict-20260101-000000-{tag}.txt")
+        );
+        assert_eq!(
+            copy_name("a/b/archive.tar.gz", ms, 77),
+            format!("a/b/archive.tar.sync-conflict-20260101-000000-{tag}.gz")
+        );
+        assert_eq!(
+            copy_name("Makefile", ms, 77),
+            format!("Makefile.sync-conflict-20260101-000000-{tag}")
+        );
+        assert_eq!(
+            copy_name("x/.bashrc", ms, 77),
+            format!("x/.bashrc.sync-conflict-20260101-000000-{tag}")
+        );
         for original in ["notes.txt", "a/b/archive.tar.gz", "Makefile", "x/.bashrc"] {
             let copy = copy_name(original, ms, 77);
             assert_eq!(parse_copy(&copy), Some((original.to_string(), tag.clone())), "{copy}");

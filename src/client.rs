@@ -20,7 +20,11 @@ impl Client {
             .timeout_global(Some(Duration::from_secs(60)))
             .build()
             .into();
-        Client { base: format!("http://{addr}"), token, agent }
+        Client {
+            base: format!("http://{addr}"),
+            token,
+            agent,
+        }
     }
 
     /// Reads the UI address from the home's configuration and the token from `api.token`.
@@ -38,24 +42,40 @@ impl Client {
         format!("{}/#token={}", self.base, self.token)
     }
 
-    fn finish<T: DeserializeOwned>(&self, what: &str, res: Result<ureq::http::Response<ureq::Body>, ureq::Error>) -> Result<T> {
+    fn finish<T: DeserializeOwned>(
+        &self,
+        what: &str,
+        res: Result<ureq::http::Response<ureq::Body>, ureq::Error>,
+    ) -> Result<T> {
         let mut res = res.map_err(|e| match e {
             ureq::Error::Io(io) if io.kind() == std::io::ErrorKind::ConnectionRefused => {
-                anyhow!("no device is running at {} (start it with `ronin-mesh daemon`)", self.base)
+                anyhow!(
+                    "no device is running at {} (start it with `ronin-mesh daemon`)",
+                    self.base
+                )
             }
             other => anyhow!("{what}: {other}"),
         })?;
         let status = res.status();
-        let text = res.body_mut().read_to_string().with_context(|| format!("{what}: reading the response"))?;
+        let text = res
+            .body_mut()
+            .read_to_string()
+            .with_context(|| format!("{what}: reading the response"))?;
         if !status.is_success() {
-            let msg = serde_json::from_str::<ApiErrorBody>(&text).map(|b| b.error).unwrap_or(text);
+            let msg = serde_json::from_str::<ApiErrorBody>(&text)
+                .map(|b| b.error)
+                .unwrap_or(text);
             return Err(anyhow!("{what}: {msg} (HTTP {})", status.as_u16()));
         }
         serde_json::from_str(&text).with_context(|| format!("{what}: unexpected response"))
     }
 
     pub fn get<T: DeserializeOwned>(&self, path: &str) -> Result<T> {
-        let res = self.agent.get(&format!("{}{path}", self.base)).header("Authorization", &format!("Bearer {}", self.token)).call();
+        let res = self
+            .agent
+            .get(&format!("{}{path}", self.base))
+            .header("Authorization", &format!("Bearer {}", self.token))
+            .call();
         self.finish(&format!("GET {path}"), res)
     }
 

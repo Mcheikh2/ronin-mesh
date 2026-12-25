@@ -11,9 +11,15 @@ use std::{
 use anyhow::{Context, Result, anyhow, bail};
 use clap::{Parser, Subcommand, ValueEnum};
 use ronin_mesh::{
-    api::{self, Ack, AddFolderRequest, DecisionRequest, JoinRequest, JoinResponse, LimitRequest, PairingView, RescanRequest, RescanResponse, ResolveRequest, SessionView, StateView},
+    api::{
+        self, Ack, AddFolderRequest, DecisionRequest, JoinRequest, JoinResponse, LimitRequest, PairingView,
+        RescanRequest, RescanResponse, ResolveRequest, SessionView, StateView,
+    },
     client::Client,
-    config::{Config, DEFAULT_DISCOVERY_PORT, DEFAULT_DISCOVERY_PORTS, DEFAULT_LISTEN, DEFAULT_UI, DiscoveryConfig, DiscoveryMode, Home, LimitsConfig},
+    config::{
+        Config, DEFAULT_DISCOVERY_PORT, DEFAULT_DISCOVERY_PORTS, DEFAULT_LISTEN, DEFAULT_UI, DiscoveryConfig,
+        DiscoveryMode, Home, LimitsConfig,
+    },
     db::{ConflictRow, FolderRow, HistoryEvent},
     node::{Node, init_home},
     sync::Choice,
@@ -21,7 +27,11 @@ use ronin_mesh::{
 };
 
 #[derive(Parser)]
-#[command(name = "ronin-mesh", version, about = "Peer-to-peer folder sync between your own devices.")]
+#[command(
+    name = "ronin-mesh",
+    version,
+    about = "Peer-to-peer folder sync between your own devices."
+)]
 struct Cli {
     /// Device home directory (default: RONIN_MESH_HOME, else the platform's local data folder).
     #[arg(long, global = true)]
@@ -158,6 +168,8 @@ enum PairCmd {
     },
 }
 
+// The names are the words a person types: keep-current, keep-copy, keep-both.
+#[allow(clippy::enum_variant_names)]
 #[derive(Clone, Copy, ValueEnum)]
 enum ChoiceArg {
     KeepCurrent,
@@ -179,14 +191,29 @@ fn main() -> ExitCode {
 fn run(cli: Cli) -> Result<ExitCode> {
     let home = Home::resolve(cli.home.as_deref())?;
     match cli.cmd {
-        Cmd::Init { name, listen, ui, discovery, discovery_port, discovery_ports, limit } => {
+        Cmd::Init {
+            name,
+            listen,
+            ui,
+            discovery,
+            discovery_port,
+            discovery_ports,
+            limit,
+        } => {
             let upload = parse_bytes(&limit).ok_or_else(|| anyhow!("cannot read the limit {limit:?}"))?;
             let cfg = Config {
                 name,
                 listen,
                 ui,
-                discovery: DiscoveryConfig { mode: discovery, port: discovery_port, ports: discovery_ports, interval_secs: 2 },
-                limits: LimitsConfig { upload_bytes_per_sec: upload },
+                discovery: DiscoveryConfig {
+                    mode: discovery,
+                    port: discovery_port,
+                    ports: discovery_ports,
+                    interval_secs: 2,
+                },
+                limits: LimitsConfig {
+                    upload_bytes_per_sec: upload,
+                },
             };
             let id = init_home(&home, &cfg)?;
             println!("Created device {} ({})", cfg.name, id.grouped());
@@ -212,8 +239,14 @@ fn run(cli: Cli) -> Result<ExitCode> {
         Cmd::AddFolder { path, id, peers } => {
             let c = Client::from_home(&home)?;
             let path = std::path::absolute(&path).unwrap_or(path);
-            let row: FolderRow =
-                c.post("/api/folders", &AddFolderRequest { path: path.to_string_lossy().into_owned(), id, peers })?;
+            let row: FolderRow = c.post(
+                "/api/folders",
+                &AddFolderRequest {
+                    path: path.to_string_lossy().into_owned(),
+                    id,
+                    peers,
+                },
+            )?;
             println!("Sharing {} as folder \"{}\"", row.path, row.folder_id);
             Ok(ExitCode::SUCCESS)
         }
@@ -243,11 +276,24 @@ fn run(cli: Cli) -> Result<ExitCode> {
             } else {
                 for k in list {
                     println!("#{}  {}  {}", k.id, k.folder, k.path);
-                    println!("     kept:  {} (edited on {} at {} UTC)", k.path, k.kept_by, format_utc(k.kept_ms));
-                    println!("     copy:  {} (edited on {} at {} UTC)", k.copy_path, k.copy_by, format_utc(k.copy_ms));
+                    println!(
+                        "     kept:  {} (edited on {} at {} UTC)",
+                        k.path,
+                        k.kept_by,
+                        format_utc(k.kept_ms)
+                    );
+                    println!(
+                        "     copy:  {} (edited on {} at {} UTC)",
+                        k.copy_path,
+                        k.copy_by,
+                        format_utc(k.copy_ms)
+                    );
                     match k.resolution {
                         Some(r) => println!("     resolved: {r}"),
-                        None => println!("     resolve with: ronin-mesh resolve {} keep-current|keep-copy|keep-both", k.id),
+                        None => println!(
+                            "     resolve with: ronin-mesh resolve {} keep-current|keep-copy|keep-both",
+                            k.id
+                        ),
                     }
                 }
             }
@@ -264,11 +310,26 @@ fn run(cli: Cli) -> Result<ExitCode> {
             println!("Conflict #{id} resolved.");
             Ok(ExitCode::SUCCESS)
         }
-        Cmd::Limit { rate, peer, use_default } => {
+        Cmd::Limit {
+            rate,
+            peer,
+            use_default,
+        } => {
             let c = Client::from_home(&home)?;
             let bps = parse_bytes(&rate).ok_or_else(|| anyhow!("cannot read the rate {rate:?}; try 512KiB or 2MiB"))?;
-            let _: Ack = c.post("/api/limit", &LimitRequest { bytes_per_sec: bps, peer: peer.clone(), use_default })?;
-            let what = if bps == 0 { "unlimited".to_string() } else { format!("{}/s", format_bytes(bps)) };
+            let _: Ack = c.post(
+                "/api/limit",
+                &LimitRequest {
+                    bytes_per_sec: bps,
+                    peer: peer.clone(),
+                    use_default,
+                },
+            )?;
+            let what = if bps == 0 {
+                "unlimited".to_string()
+            } else {
+                format!("{}/s", format_bytes(bps))
+            };
             match peer {
                 Some(p) if use_default => println!("Device {p} now uses the default limit."),
                 Some(p) => println!("Upload limit to {p}: {what}"),
@@ -297,8 +358,15 @@ fn run(cli: Cli) -> Result<ExitCode> {
 fn daemon(home: Home) -> Result<ExitCode> {
     let filter = tracing_subscriber::EnvFilter::try_from_env("RONIN_MESH_LOG")
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
-    tracing_subscriber::fmt().with_env_filter(filter).with_writer(std::io::stderr).with_ansi(false).init();
-    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(4).enable_all().build()?;
+    tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_writer(std::io::stderr)
+        .with_ansi(false)
+        .init();
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .enable_all()
+        .build()?;
     rt.block_on(async move {
         let started = Instant::now();
         let node = Node::start(home).await?;
@@ -334,13 +402,20 @@ fn rate(bps: f64) -> String {
 fn print_status(s: &StateView) {
     let d = &s.device;
     println!("Ronin Mesh {} | {} | {}", d.version, d.name, d.grouped_id);
-    println!("  sync {}  web UI http://{}  discovery {}  up {} s", d.listen, d.ui, d.discovery, d.uptime_s);
+    println!(
+        "  sync {}  web UI http://{}  discovery {}  up {} s",
+        d.listen, d.ui, d.discovery, d.uptime_s
+    );
     println!("Devices");
     if s.peers.is_empty() {
         println!("  none paired yet (ronin-mesh pair invite)");
     }
     for p in &s.peers {
-        let limit = if p.effective_limit_bps == 0 { "no limit".into() } else { format!("limit {}", rate(p.effective_limit_bps as f64)) };
+        let limit = if p.effective_limit_bps == 0 {
+            "no limit".into()
+        } else {
+            format!("limit {}", rate(p.effective_limit_bps as f64))
+        };
         println!(
             "  {:<12} {:<9} {:<21} up {:>11}  down {:>11}  {}",
             p.name,
@@ -361,7 +436,14 @@ fn print_status(s: &StateView) {
         } else {
             "in sync".into()
         };
-        println!("  {:<12} {} files, {:<10} {}  {}", f.id, f.files, format_bytes(f.bytes), state, f.path);
+        println!(
+            "  {:<12} {} files, {:<10} {}  {}",
+            f.id,
+            f.files,
+            format_bytes(f.bytes),
+            state,
+            f.path
+        );
         if let Some(e) = &f.error {
             println!("               last problem: {e}");
         }
@@ -369,7 +451,11 @@ fn print_status(s: &StateView) {
     if !s.transfers.is_empty() {
         println!("Transfers");
         for t in &s.transfers {
-            let pct = if t.size == 0 { 100.0 } else { t.done as f64 * 100.0 / t.size as f64 };
+            let pct = if t.size == 0 {
+                100.0
+            } else {
+                t.done as f64 * 100.0 / t.size as f64
+            };
             println!(
                 "  {}/{} from {}  {:.0}%  transferred {}, reused {}, resumed {}",
                 t.folder,
@@ -405,9 +491,20 @@ fn print_event(e: &HistoryEvent) {
         if let Some(r) = e.bytes_resumed.filter(|r| *r > 0) {
             bytes.push_str(&format!(", resumed {}", format_bytes(r)));
         }
-        detail = if detail.is_empty() { bytes } else { format!("{detail} ({bytes})") };
+        detail = if detail.is_empty() {
+            bytes
+        } else {
+            format!("{detail} ({bytes})")
+        };
     }
-    println!("{}  {:<17} {:<34} {:<10} {}", format_utc(e.at_ms), e.kind, place, who, detail);
+    println!(
+        "{}  {:<17} {:<34} {:<10} {}",
+        format_utc(e.at_ms),
+        e.kind,
+        place,
+        who,
+        detail
+    );
 }
 
 fn find_session(v: &PairingView, id: u64) -> Option<&SessionView> {
@@ -505,9 +602,15 @@ fn pair(home: &Home, cmd: PairCmd) -> Result<ExitCode> {
             let known: Vec<u64> = before.sessions.iter().map(|s| s.id).collect();
             let inv: api::InvitationView = c.post("/api/pair/invite", &serde_json::json!({}))?;
             let state: StateView = c.get("/api/state")?;
-            println!("Pairing code:  {}   (valid 10 minutes, {} attempts)", inv.formatted, inv.attempts_left);
+            println!(
+                "Pairing code:  {}   (valid 10 minutes, {} attempts)",
+                inv.formatted, inv.attempts_left
+            );
             println!("On the other device run:");
-            println!("  ronin-mesh pair join {} --addr {}", inv.formatted, state.device.listen);
+            println!(
+                "  ronin-mesh pair join {} --addr {}",
+                inv.formatted, state.device.listen
+            );
             if no_wait {
                 return Ok(ExitCode::SUCCESS);
             }
@@ -518,19 +621,39 @@ fn pair(home: &Home, cmd: PairCmd) -> Result<ExitCode> {
                     bail!("no device joined within {timeout} s");
                 }
                 let v: PairingView = c.get("/api/pair")?;
-                if let Some(s) = v.sessions.iter().find(|s| s.role == "inviter" && !known.contains(&s.id)) {
+                if let Some(s) = v
+                    .sessions
+                    .iter()
+                    .find(|s| s.role == "inviter" && !known.contains(&s.id))
+                {
                     break s.id;
                 }
                 std::thread::sleep(Duration::from_millis(250));
             };
             confirm_interactively(&c, id, Duration::from_secs(timeout))
         }
-        PairCmd::Join { code, addr, device, no_wait, timeout } => {
+        PairCmd::Join {
+            code,
+            addr,
+            device,
+            no_wait,
+            timeout,
+        } => {
             let r: JoinResponse = c
-                .post("/api/pair/join", &JoinRequest { code, address: addr, device_id: device })
+                .post(
+                    "/api/pair/join",
+                    &JoinRequest {
+                        code,
+                        address: addr,
+                        device_id: device,
+                    },
+                )
                 .context("starting to pair")?;
             if no_wait {
-                println!("Pairing session {} started; finish it with: ronin-mesh pair confirm <digits>", r.session);
+                println!(
+                    "Pairing session {} started; finish it with: ronin-mesh pair confirm <digits>",
+                    r.session
+                );
                 return Ok(ExitCode::SUCCESS);
             }
             confirm_interactively(&c, r.session, Duration::from_secs(timeout))
@@ -545,7 +668,10 @@ fn pair(home: &Home, cmd: PairCmd) -> Result<ExitCode> {
                 let open: Vec<&SessionView> = v
                     .sessions
                     .iter()
-                    .filter(|s| matches!(s.phase.as_str(), "connecting" | "verifying" | "awaiting-decision") && s.local_decision.is_none())
+                    .filter(|s| {
+                        matches!(s.phase.as_str(), "connecting" | "verifying" | "awaiting-decision")
+                            && s.local_decision.is_none()
+                    })
                     .collect();
                 match open.as_slice() {
                     [one] => break one.id,
@@ -563,8 +689,15 @@ fn pair(home: &Home, cmd: PairCmd) -> Result<ExitCode> {
         PairCmd::Refuse => {
             let v: PairingView = c.get("/api/pair")?;
             let mut n = 0;
-            for s in v.sessions.iter().filter(|s| s.phase == "awaiting-decision" && s.local_decision.is_none()) {
-                let _: Ack = c.post(&format!("/api/pair/{}/decision", s.id), &DecisionRequest { accept: false })?;
+            for s in v
+                .sessions
+                .iter()
+                .filter(|s| s.phase == "awaiting-decision" && s.local_decision.is_none())
+            {
+                let _: Ack = c.post(
+                    &format!("/api/pair/{}/decision", s.id),
+                    &DecisionRequest { accept: false },
+                )?;
                 n += 1;
             }
             println!("{n} pairing(s) refused.");
@@ -577,7 +710,10 @@ fn pair(home: &Home, cmd: PairCmd) -> Result<ExitCode> {
                 return Ok(ExitCode::SUCCESS);
             }
             match &v.invitation {
-                Some(i) => println!("Invitation open: code {} ({} attempts left)", i.formatted, i.attempts_left),
+                Some(i) => println!(
+                    "Invitation open: code {} ({} attempts left)",
+                    i.formatted, i.attempts_left
+                ),
                 None => println!("No invitation open."),
             }
             for s in &v.sessions {

@@ -44,19 +44,59 @@ pub struct FolderAnnounce {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Message {
     // Pairing (on a connection between devices that are not yet paired).
-    PairHello { name: String, listen_port: Option<u16> },
-    PairStart { name: String, commitment: [u8; 32], spake: Vec<u8> },
-    PairResponse { nonce: [u8; 32], spake: Vec<u8>, confirm: [u8; 32] },
-    PairReveal { nonce: [u8; 32], confirm: [u8; 32] },
-    PairDecision { accept: bool },
-    PairFailed { reason: String },
+    PairHello {
+        name: String,
+        listen_port: Option<u16>,
+    },
+    PairStart {
+        name: String,
+        commitment: [u8; 32],
+        spake: Vec<u8>,
+    },
+    PairResponse {
+        nonce: [u8; 32],
+        spake: Vec<u8>,
+        confirm: [u8; 32],
+    },
+    PairReveal {
+        nonce: [u8; 32],
+        confirm: [u8; 32],
+    },
+    PairDecision {
+        accept: bool,
+    },
+    PairFailed {
+        reason: String,
+    },
     // Synchronisation (between paired devices).
-    Hello { name: String, listen_port: Option<u16>, folders: Vec<FolderAnnounce> },
-    IndexRequest { folder: String, since: u64 },
-    IndexUpdate { folder: String, index_id: u64, max_sequence: u64, entries: Vec<FileEntry> },
-    ChunkRequest { id: u32, folder: String, hash: [u8; 32], len: u32 },
-    ChunkData { id: u32, data: Vec<u8> },
-    ChunkMissing { id: u32 },
+    Hello {
+        name: String,
+        listen_port: Option<u16>,
+        folders: Vec<FolderAnnounce>,
+    },
+    IndexRequest {
+        folder: String,
+        since: u64,
+    },
+    IndexUpdate {
+        folder: String,
+        index_id: u64,
+        max_sequence: u64,
+        entries: Vec<FileEntry>,
+    },
+    ChunkRequest {
+        id: u32,
+        folder: String,
+        hash: [u8; 32],
+        len: u32,
+    },
+    ChunkData {
+        id: u32,
+        data: Vec<u8>,
+    },
+    ChunkMissing {
+        id: u32,
+    },
     Ping,
     Pong,
 }
@@ -92,7 +132,12 @@ pub fn decode(bytes: &[u8]) -> Result<Message, postcard::Error> {
 
 /// A name received from a peer: trimmed, without control characters, at most `MAX_NAME` bytes.
 pub fn clean_name(name: &str) -> String {
-    let mut out: String = name.chars().filter(|c| !c.is_control()).collect::<String>().trim().to_string();
+    let mut out: String = name
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect::<String>()
+        .trim()
+        .to_string();
     while out.len() > MAX_NAME {
         out.pop();
     }
@@ -104,7 +149,9 @@ pub fn clean_name(name: &str) -> String {
 pub fn valid_folder_id(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= 64
-        && id.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '-' | '_' | '.'))
+        && id
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '-' | '_' | '.'))
         && id.chars().next().is_some_and(|c| c.is_ascii_alphanumeric())
 }
 
@@ -117,14 +164,35 @@ mod tests {
         let mut v = VersionVector::new();
         v.increment(5, 0);
         let msgs = vec![
-            Message::Hello { name: "laptop".into(), listen_port: Some(47223), folders: vec![FolderAnnounce { folder: "docs".into(), index_id: 1, max_sequence: 9 }] },
+            Message::Hello {
+                name: "laptop".into(),
+                listen_port: Some(47223),
+                folders: vec![FolderAnnounce {
+                    folder: "docs".into(),
+                    index_id: 1,
+                    max_sequence: 9,
+                }],
+            },
             Message::IndexUpdate {
                 folder: "docs".into(),
                 index_id: 1,
                 max_sequence: 9,
-                entries: vec![FileEntry { path: "a.txt".into(), sequence: 9, version: v, deleted: false, size: 3, hash: Some([1; 32]), chunks: vec![ChunkRef { hash: [2; 32], len: 3 }], modified_ms: 5, modified_by: 5 }],
+                entries: vec![FileEntry {
+                    path: "a.txt".into(),
+                    sequence: 9,
+                    version: v,
+                    deleted: false,
+                    size: 3,
+                    hash: Some([1; 32]),
+                    chunks: vec![ChunkRef { hash: [2; 32], len: 3 }],
+                    modified_ms: 5,
+                    modified_by: 5,
+                }],
             },
-            Message::ChunkData { id: 7, data: vec![0u8; 70_000] },
+            Message::ChunkData {
+                id: 7,
+                data: vec![0u8; 70_000],
+            },
             Message::Ping,
         ];
         for m in msgs {

@@ -24,7 +24,12 @@ pub struct BucketCore {
 impl BucketCore {
     pub fn new(rate: u64, now: Instant) -> Self {
         let capacity = Self::capacity_for(rate);
-        BucketCore { rate, capacity, tokens: capacity, last: now }
+        BucketCore {
+            rate,
+            capacity,
+            tokens: capacity,
+            last: now,
+        }
     }
 
     fn capacity_for(rate: u64) -> f64 {
@@ -41,7 +46,11 @@ impl BucketCore {
         self.rate = rate;
         self.capacity = Self::capacity_for(rate);
         // Leaving or entering "unlimited" starts from a full bucket: no debt survives.
-        self.tokens = if was_unlimited || rate == 0 { self.capacity } else { self.tokens.min(self.capacity) };
+        self.tokens = if was_unlimited || rate == 0 {
+            self.capacity
+        } else {
+            self.tokens.min(self.capacity)
+        };
     }
 
     fn refill(&mut self, now: Instant) {
@@ -60,7 +69,11 @@ impl BucketCore {
         }
         self.refill(now);
         self.tokens -= n as f64;
-        if self.tokens >= 0.0 { Duration::ZERO } else { Duration::from_secs_f64(-self.tokens / self.rate as f64) }
+        if self.tokens >= 0.0 {
+            Duration::ZERO
+        } else {
+            Duration::from_secs_f64(-self.tokens / self.rate as f64)
+        }
     }
 }
 
@@ -72,7 +85,9 @@ pub struct TokenBucket {
 
 impl TokenBucket {
     pub fn new(rate: u64) -> Self {
-        TokenBucket { core: Mutex::new(BucketCore::new(rate, Instant::now())) }
+        TokenBucket {
+            core: Mutex::new(BucketCore::new(rate, Instant::now())),
+        }
     }
 
     pub fn rate(&self) -> u64 {
@@ -117,13 +132,21 @@ mod tests {
 
     #[test]
     fn long_run_rate_matches_the_limit() {
-        for (rate, frame) in [(1_000_000u64, 65_535u64), (100_000, 65_535), (10_000_000, 16_384), (50_000, 200_000)] {
+        for (rate, frame) in [
+            (1_000_000u64, 65_535u64),
+            (100_000, 65_535),
+            (10_000_000, 16_384),
+            (50_000, 200_000),
+        ] {
             let total = rate * 20;
             let secs = simulate(rate, total, frame);
             // The first burst is free, so the time is (total - burst) / rate.
             let burst = BucketCore::capacity_for(rate);
             let expected = (total as f64 - burst) / rate as f64;
-            assert!((secs - expected).abs() < 0.01 * expected, "rate {rate} frame {frame}: {secs} s vs {expected} s");
+            assert!(
+                (secs - expected).abs() < 0.01 * expected,
+                "rate {rate} frame {frame}: {secs} s vs {expected} s"
+            );
         }
     }
 

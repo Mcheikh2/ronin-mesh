@@ -51,9 +51,16 @@ pub fn chunk_reader<R: Read>(reader: R) -> io::Result<FileManifest> {
         })?;
         whole.update(&chunk.data);
         size += chunk.data.len() as u64;
-        chunks.push(ChunkRef { hash: hash_bytes(&chunk.data), len: chunk.data.len() as u32 });
+        chunks.push(ChunkRef {
+            hash: hash_bytes(&chunk.data),
+            len: chunk.data.len() as u32,
+        });
     }
-    Ok(FileManifest { size, hash: *whole.finalize().as_bytes(), chunks })
+    Ok(FileManifest {
+        size,
+        hash: *whole.finalize().as_bytes(),
+        chunks,
+    })
 }
 
 /// Chunks and hashes a file on disk.
@@ -66,10 +73,17 @@ pub fn chunk_bytes(data: &[u8]) -> FileManifest {
     let chunks = FastCDC::new(data, MIN_CHUNK, AVG_CHUNK, MAX_CHUNK)
         .map(|c| {
             let slice = &data[c.offset..c.offset + c.length];
-            ChunkRef { hash: hash_bytes(slice), len: c.length as u32 }
+            ChunkRef {
+                hash: hash_bytes(slice),
+                len: c.length as u32,
+            }
         })
         .collect();
-    FileManifest { size: data.len() as u64, hash: hash_bytes(data), chunks }
+    FileManifest {
+        size: data.len() as u64,
+        hash: hash_bytes(data),
+        chunks,
+    }
 }
 
 /// The byte offset of every chunk.
@@ -146,7 +160,12 @@ mod tests {
         edited.splice(1_000_000..1_000_000, b"inserted text".iter().copied());
         let after = chunk_bytes(&edited);
         let old: std::collections::HashSet<_> = before.chunks.iter().map(|c| c.hash).collect();
-        let new_bytes: u64 = after.chunks.iter().filter(|c| !old.contains(&c.hash)).map(|c| c.len as u64).sum();
+        let new_bytes: u64 = after
+            .chunks
+            .iter()
+            .filter(|c| !old.contains(&c.hash))
+            .map(|c| c.len as u64)
+            .sum();
         // Fixed-size blocks would re-send everything after the insertion (about 1 MB); here only the
         // chunk or two around it change.
         assert!(new_bytes <= 2 * MAX_CHUNK as u64, "new bytes {new_bytes}");

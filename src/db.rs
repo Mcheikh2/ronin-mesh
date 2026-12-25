@@ -248,7 +248,8 @@ fn peer_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<PeerRow> {
     let key: Vec<u8> = r.get(1)?;
     Ok(PeerRow {
         device_id: DeviceId::parse(&id).ok_or_else(|| rusqlite::Error::InvalidColumnName("device_id".into()))?,
-        public_key: PublicKey::from_slice(&key).ok_or_else(|| rusqlite::Error::InvalidColumnName("public_key".into()))?,
+        public_key: PublicKey::from_slice(&key)
+            .ok_or_else(|| rusqlite::Error::InvalidColumnName("public_key".into()))?,
         name: r.get(2)?,
         address: r.get(3)?,
         paired_ms: r.get(4)?,
@@ -318,14 +319,21 @@ impl Db {
         match version {
             0 => {
                 let tables: i64 =
-                    conn.query_row("SELECT count(*) FROM sqlite_master WHERE type = 'table'", [], |r| r.get(0))?;
+                    conn.query_row("SELECT count(*) FROM sqlite_master WHERE type = 'table'", [], |r| {
+                        r.get(0)
+                    })?;
                 if tables != 0 {
                     anyhow::bail!("{} is not a Ronin Mesh index; refusing to change it", path.display());
                 }
-                conn.execute_batch(&format!("BEGIN; {SCHEMA} PRAGMA user_version = {SCHEMA_VERSION}; COMMIT;"))?;
+                conn.execute_batch(&format!(
+                    "BEGIN; {SCHEMA} PRAGMA user_version = {SCHEMA_VERSION}; COMMIT;"
+                ))?;
             }
             SCHEMA_VERSION => {}
-            v => anyhow::bail!("{} has index format {v}, this build reads {SCHEMA_VERSION}", path.display()),
+            v => anyhow::bail!(
+                "{} has index format {v}, this build reads {SCHEMA_VERSION}",
+                path.display()
+            ),
         }
         Ok(Db { conn: Mutex::new(conn) })
     }
@@ -374,19 +382,31 @@ impl Db {
 
     pub fn peer(&self, id: &DeviceId) -> Result<Option<PeerRow>> {
         self.read(|c| {
-            c.query_row(&format!("SELECT {PEER_COLS} FROM peers WHERE device_id = ?1"), [id.as_str()], peer_from_row)
-                .optional()
+            c.query_row(
+                &format!("SELECT {PEER_COLS} FROM peers WHERE device_id = ?1"),
+                [id.as_str()],
+                peer_from_row,
+            )
+            .optional()
         })
     }
 
     pub fn set_peer_address(&self, id: &DeviceId, addr: &str) -> Result<()> {
-        self.write(|tx| tx.execute("UPDATE peers SET address = ?2 WHERE device_id = ?1", params![id.as_str(), addr]))?;
+        self.write(|tx| {
+            tx.execute(
+                "UPDATE peers SET address = ?2 WHERE device_id = ?1",
+                params![id.as_str(), addr],
+            )
+        })?;
         Ok(())
     }
 
     pub fn set_peer_limit(&self, id: &DeviceId, limit: Option<u64>) -> Result<bool> {
         let n = self.write(|tx| {
-            tx.execute("UPDATE peers SET limit_bps = ?2 WHERE device_id = ?1", params![id.as_str(), limit.map(|v| v as i64)])
+            tx.execute(
+                "UPDATE peers SET limit_bps = ?2 WHERE device_id = ?1",
+                params![id.as_str(), limit.map(|v| v as i64)],
+            )
         })?;
         Ok(n == 1)
     }
@@ -400,7 +420,10 @@ impl Db {
                 params![f.folder_id, f.path, f.index_id as i64, f.sequence as i64, f.added_ms],
             )?;
             for p in peers {
-                tx.execute("INSERT OR IGNORE INTO folder_peers VALUES (?1, ?2)", params![f.folder_id, p.as_str()])?;
+                tx.execute(
+                    "INSERT OR IGNORE INTO folder_peers VALUES (?1, ?2)",
+                    params![f.folder_id, p.as_str()],
+                )?;
             }
             Ok(())
         })
@@ -415,8 +438,12 @@ impl Db {
 
     pub fn folder(&self, id: &str) -> Result<Option<FolderRow>> {
         self.read(|c| {
-            c.query_row(&format!("SELECT {FOLDER_COLS} FROM folders WHERE folder_id = ?1"), [id], folder_from_row)
-                .optional()
+            c.query_row(
+                &format!("SELECT {FOLDER_COLS} FROM folders WHERE folder_id = ?1"),
+                [id],
+                folder_from_row,
+            )
+            .optional()
         })
     }
 
@@ -432,19 +459,25 @@ impl Db {
     /// True when `folder` exists here and is shared with the paired device `peer`.
     pub fn shared_with(&self, folder: &str, peer: &DeviceId) -> Result<bool> {
         self.read(|c| {
-            let exists: bool =
-                c.query_row("SELECT count(*) FROM folders WHERE folder_id = ?1", [folder], |r| r.get::<_, i64>(0))? > 0;
+            let exists: bool = c.query_row("SELECT count(*) FROM folders WHERE folder_id = ?1", [folder], |r| {
+                r.get::<_, i64>(0)
+            })? > 0;
             if !exists {
                 return Ok(false);
             }
-            let paired: bool = c.query_row("SELECT count(*) FROM peers WHERE device_id = ?1", [peer.as_str()], |r| {
-                r.get::<_, i64>(0)
-            })? > 0;
+            let paired: bool = c.query_row(
+                "SELECT count(*) FROM peers WHERE device_id = ?1",
+                [peer.as_str()],
+                |r| r.get::<_, i64>(0),
+            )? > 0;
             if !paired {
                 return Ok(false);
             }
-            let limited: i64 =
-                c.query_row("SELECT count(*) FROM folder_peers WHERE folder_id = ?1", [folder], |r| r.get(0))?;
+            let limited: i64 = c.query_row(
+                "SELECT count(*) FROM folder_peers WHERE folder_id = ?1",
+                [folder],
+                |r| r.get(0),
+            )?;
             if limited == 0 {
                 return Ok(true);
             }
@@ -485,14 +518,17 @@ impl Db {
             let mut st = c.prepare(&format!(
                 "SELECT {ENTRY_COLS} FROM files WHERE folder_id = ?1 AND sequence > ?2 ORDER BY sequence LIMIT ?3"
             ))?;
-            st.query_map(params![folder, since as i64, limit as i64], |r| entry_from_row(r, 0))?.collect()
+            st.query_map(params![folder, since as i64, limit as i64], |r| entry_from_row(r, 0))?
+                .collect()
         })
     }
 
     pub fn max_sequence(&self, folder: &str) -> Result<u64> {
         self.read(|c| {
-            c.query_row("SELECT sequence FROM folders WHERE folder_id = ?1", [folder], |r| r.get::<_, i64>(0))
-                .map(|v| v as u64)
+            c.query_row("SELECT sequence FROM folders WHERE folder_id = ?1", [folder], |r| {
+                r.get::<_, i64>(0)
+            })
+            .map(|v| v as u64)
         })
     }
 
@@ -535,7 +571,10 @@ impl Db {
     /// Forgets a peer's index of a folder (it rebuilt its index): its entries will be sent again.
     pub fn reset_remote(&self, peer: &DeviceId, folder: &str, index_id: u64) -> Result<()> {
         self.write(|tx| {
-            tx.execute("DELETE FROM remote_files WHERE device_id = ?1 AND folder_id = ?2", params![peer.as_str(), folder])?;
+            tx.execute(
+                "DELETE FROM remote_files WHERE device_id = ?1 AND folder_id = ?2",
+                params![peer.as_str(), folder],
+            )?;
             tx.execute(
                 "INSERT OR REPLACE INTO peer_index_state VALUES (?1, ?2, ?3, 0)",
                 params![peer.as_str(), folder, index_id as i64],
@@ -695,8 +734,12 @@ impl Db {
 
     pub fn conflict(&self, id: i64) -> Result<Option<ConflictRow>> {
         self.read(|c| {
-            c.query_row(&format!("SELECT {CONFLICT_COLS} FROM conflicts WHERE id = ?1"), [id], conflict_from_row)
-                .optional()
+            c.query_row(
+                &format!("SELECT {CONFLICT_COLS} FROM conflicts WHERE id = ?1"),
+                [id],
+                conflict_from_row,
+            )
+            .optional()
         })
     }
 }
@@ -756,7 +799,10 @@ pub fn put_file(
             local.map(|l| l.1)
         ],
     )?;
-    tx.execute("DELETE FROM chunks WHERE folder_id = ?1 AND path = ?2", params![folder, entry.path])?;
+    tx.execute(
+        "DELETE FROM chunks WHERE folder_id = ?1 AND path = ?2",
+        params![folder, entry.path],
+    )?;
     if !entry.deleted {
         let mut st = tx.prepare_cached("INSERT INTO chunks VALUES (?1, ?2, ?3, ?4, ?5)")?;
         let mut offset = 0i64;
@@ -798,8 +844,14 @@ pub fn insert_history(tx: &Transaction<'_>, ev: &HistoryEvent) -> rusqlite::Resu
 }
 
 pub fn finish_transfer(tx: &Transaction<'_>, folder: &str, target: &[u8; 32]) -> rusqlite::Result<()> {
-    tx.execute("DELETE FROM transfer_chunks WHERE folder_id = ?1 AND target_hash = ?2", params![folder, target.as_slice()])?;
-    tx.execute("DELETE FROM transfers WHERE folder_id = ?1 AND target_hash = ?2", params![folder, target.as_slice()])?;
+    tx.execute(
+        "DELETE FROM transfer_chunks WHERE folder_id = ?1 AND target_hash = ?2",
+        params![folder, target.as_slice()],
+    )?;
+    tx.execute(
+        "DELETE FROM transfers WHERE folder_id = ?1 AND target_hash = ?2",
+        params![folder, target.as_slice()],
+    )?;
     Ok(())
 }
 
@@ -876,22 +928,41 @@ mod tests {
     #[test]
     fn files_sequences_and_chunk_locations() {
         let (db, dir) = temp_db("files");
-        db.add_folder(&FolderRow { folder_id: "f".into(), path: "x".into(), index_id: 1, sequence: 0, added_ms: 0 }, &[])
+        db.add_folder(
+            &FolderRow {
+                folder_id: "f".into(),
+                path: "x".into(),
+                index_id: 1,
+                sequence: 0,
+                added_ms: 0,
+            },
+            &[],
+        )
+        .unwrap();
+        db.write(|tx| put_file(tx, "f", &entry("a.txt", 1), Some((10, 99))))
             .unwrap();
-        db.write(|tx| put_file(tx, "f", &entry("a.txt", 1), Some((10, 99)))).unwrap();
-        db.write(|tx| put_file(tx, "f", &entry("b.txt", 1), Some((10, 99)))).unwrap();
+        db.write(|tx| put_file(tx, "f", &entry("b.txt", 1), Some((10, 99))))
+            .unwrap();
         assert_eq!(db.max_sequence("f").unwrap(), 2);
         let since = db.entries_since("f", 1, 10).unwrap();
         assert_eq!(since.len(), 1);
         assert_eq!(since[0].path, "b.txt");
         assert_eq!(db.find_chunk("f", &[3; 32]).unwrap().len(), 2);
-        assert_eq!(db.find_chunk("f", &[3; 32]).unwrap()[0].1, 4, "offset of the second chunk");
+        assert_eq!(
+            db.find_chunk("f", &[3; 32]).unwrap()[0].1,
+            4,
+            "offset of the second chunk"
+        );
         let mut del = entry("a.txt", 1);
         del.deleted = true;
         del.chunks.clear();
         del.hash = None;
         db.write(|tx| put_file(tx, "f", &del, None)).unwrap();
-        assert_eq!(db.find_chunk("f", &[3; 32]).unwrap().len(), 1, "deleted file no longer offers chunks");
+        assert_eq!(
+            db.find_chunk("f", &[3; 32]).unwrap().len(),
+            1,
+            "deleted file no longer offers chunks"
+        );
         assert_eq!(db.folder_totals("f").unwrap(), (1, 10));
         drop(db);
         let _ = std::fs::remove_dir_all(dir);
@@ -902,7 +973,8 @@ mod tests {
         let (_db, dir) = temp_db("foreign");
         let other = dir.join("other.db");
         let c = Connection::open(&other).unwrap();
-        c.execute_batch("CREATE TABLE t (x); INSERT INTO t VALUES (1);").unwrap();
+        c.execute_batch("CREATE TABLE t (x); INSERT INTO t VALUES (1);")
+            .unwrap();
         drop(c);
         assert!(Db::open(&other).is_err());
         let c = Connection::open(&other).unwrap();

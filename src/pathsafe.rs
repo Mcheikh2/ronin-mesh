@@ -41,7 +41,12 @@ pub enum PathError {
 const DEVICE_NAMES: [&str; 4] = ["CON", "PRN", "AUX", "NUL"];
 
 fn is_device_name(component: &str) -> bool {
-    let base = component.split('.').next().unwrap_or("").trim_end().to_ascii_uppercase();
+    let base = component
+        .split('.')
+        .next()
+        .unwrap_or("")
+        .trim_end()
+        .to_ascii_uppercase();
     if DEVICE_NAMES.contains(&base.as_str()) {
         return true;
     }
@@ -126,7 +131,15 @@ mod tests {
 
     #[test]
     fn accepts_ordinary_paths() {
-        for ok in ["a.txt", "docs/report 2026.pdf", "ünïcode/файл.md", "a/b/c/d.e.f", ".hidden", "COMPANY.txt", "com10"] {
+        for ok in [
+            "a.txt",
+            "docs/report 2026.pdf",
+            "ünïcode/файл.md",
+            "a/b/c/d.e.f",
+            ".hidden",
+            "COMPANY.txt",
+            "com10",
+        ] {
             assert_eq!(validate(ok), Ok(()), "{ok}");
         }
     }

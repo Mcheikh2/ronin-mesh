@@ -267,15 +267,25 @@ pub fn state_view(inner: &Inner) -> StateView {
             let syncing: Vec<String> = match conn.as_ref().filter(|_| connected) {
                 Some(c) => {
                     let announced = c.announced.lock().expect("announced lock");
-                    offered.iter().filter(|f| announced.iter().any(|a| &a.folder == *f)).cloned().collect()
+                    offered
+                        .iter()
+                        .filter(|f| announced.iter().any(|a| &a.folder == *f))
+                        .cloned()
+                        .collect()
                 }
                 None => Vec::new(),
             };
             let sending: Vec<String> = match conn.as_ref().filter(|_| connected) {
                 Some(c) => {
                     let recent = std::time::Instant::now() - std::time::Duration::from_secs(3);
-                    let mut v: Vec<String> =
-                        c.sent_folders.lock().expect("sent lock").iter().filter(|(_, t)| **t > recent).map(|(f, _)| f.clone()).collect();
+                    let mut v: Vec<String> = c
+                        .sent_folders
+                        .lock()
+                        .expect("sent lock")
+                        .iter()
+                        .filter(|(_, t)| **t > recent)
+                        .map(|(f, _)| f.clone())
+                        .collect();
                     v.sort();
                     v
                 }
@@ -290,10 +300,26 @@ pub fn state_view(inner: &Inner) -> StateView {
                 sas: p.sas.clone(),
                 limit_bps: p.limit_bps,
                 effective_limit_bps: p.limit_bps.unwrap_or(default_limit),
-                rate_out_bps: if connected { last.map(|s| s.1).unwrap_or(0.0) } else { 0.0 },
-                rate_in_bps: if connected { last.map(|s| s.2).unwrap_or(0.0) } else { 0.0 },
-                bytes_out: r.closed_out + conn.as_ref().map(|c| c.bytes_out.load(std::sync::atomic::Ordering::Relaxed)).unwrap_or(0),
-                bytes_in: r.closed_in + conn.as_ref().map(|c| c.bytes_in.load(std::sync::atomic::Ordering::Relaxed)).unwrap_or(0),
+                rate_out_bps: if connected {
+                    last.map(|s| s.1).unwrap_or(0.0)
+                } else {
+                    0.0
+                },
+                rate_in_bps: if connected {
+                    last.map(|s| s.2).unwrap_or(0.0)
+                } else {
+                    0.0
+                },
+                bytes_out: r.closed_out
+                    + conn
+                        .as_ref()
+                        .map(|c| c.bytes_out.load(std::sync::atomic::Ordering::Relaxed))
+                        .unwrap_or(0),
+                bytes_in: r.closed_in
+                    + conn
+                        .as_ref()
+                        .map(|c| c.bytes_in.load(std::sync::atomic::Ordering::Relaxed))
+                        .unwrap_or(0),
                 samples: r.samples.iter().copied().collect(),
                 syncing,
                 offered,
@@ -313,7 +339,13 @@ pub fn state_view(inner: &Inner) -> StateView {
                 files,
                 bytes,
                 sequence: *f.changed.borrow(),
-                peers: inner.db.folder_peers(&f.row.folder_id).unwrap_or_default().iter().map(|d| d.to_string()).collect(),
+                peers: inner
+                    .db
+                    .folder_peers(&f.row.folder_id)
+                    .unwrap_or_default()
+                    .iter()
+                    .map(|d| d.to_string())
+                    .collect(),
                 need_files,
                 need_bytes,
                 error: f.last_error.lock().expect("error lock").clone(),
@@ -338,7 +370,7 @@ pub fn state_view(inner: &Inner) -> StateView {
             started_ms: t.started_ms,
         })
         .collect();
-    transfers.sort_by(|a, b| a.started_ms.cmp(&b.started_ms));
+    transfers.sort_by_key(|a| a.started_ms);
     let nearby = inner
         .nearby
         .lock()
@@ -378,20 +410,30 @@ fn pairing_view(inner: &Inner) -> PairingView {
     let p = inner.pairing.lock().expect("pairing lock");
     let now = now_ms();
     PairingView {
-        invitation: p.invitation.as_ref().filter(|i| i.is_open(now)).map(|i| InvitationView {
-            code: i.code.clone(),
-            formatted: pairing::format_code(&i.code),
-            expires_ms: i.expires_ms,
-            attempts_left: i.attempts_left,
-        }),
+        invitation: p
+            .invitation
+            .as_ref()
+            .filter(|i| i.is_open(now))
+            .map(|i| InvitationView {
+                code: i.code.clone(),
+                formatted: pairing::format_code(&i.code),
+                expires_ms: i.expires_ms,
+                attempts_left: i.attempts_left,
+            }),
         sessions: p
             .sessions
             .iter()
             .rev()
             .map(|s| SessionView {
                 id: s.id,
-                role: serde_json::to_value(s.role).ok().and_then(|v| v.as_str().map(String::from)).unwrap_or_default(),
-                phase: serde_json::to_value(s.phase).ok().and_then(|v| v.as_str().map(String::from)).unwrap_or_default(),
+                role: serde_json::to_value(s.role)
+                    .ok()
+                    .and_then(|v| v.as_str().map(String::from))
+                    .unwrap_or_default(),
+                phase: serde_json::to_value(s.phase)
+                    .ok()
+                    .and_then(|v| v.as_str().map(String::from))
+                    .unwrap_or_default(),
                 sas: s.sas.clone(),
                 peer_name: s.peer_name.clone(),
                 peer_id: s.peer_id.clone(),
@@ -461,7 +503,10 @@ async fn post_join(State(st): State<Arc<ApiState>>, body: Bytes) -> ApiResult<Jo
     let req: JoinRequest = parse(&body)?;
     let code = pairing::normalize_code(&req.code).ok_or_else(|| ApiError::bad("the code must be 8 digits"))?;
     let addr: SocketAddr = match (&req.address, &req.device_id) {
-        (Some(a), _) => a.trim().parse().map_err(|_| ApiError::bad("address must be host:port, for example 127.0.0.1:47224"))?,
+        (Some(a), _) => a
+            .trim()
+            .parse()
+            .map_err(|_| ApiError::bad("address must be host:port, for example 127.0.0.1:47224"))?,
         (None, Some(d)) => {
             let id = DeviceId::parse(d).ok_or_else(|| ApiError::bad("invalid device id"))?;
             st.inner
@@ -500,7 +545,9 @@ async fn post_limit(State(st): State<Arc<ApiState>>, body: Bytes) -> ApiResult<A
     let inner = &st.inner;
     let detail = match &req.peer {
         None => {
-            inner.default_limit.store(req.bytes_per_sec, std::sync::atomic::Ordering::Relaxed);
+            inner
+                .default_limit
+                .store(req.bytes_per_sec, std::sync::atomic::Ordering::Relaxed);
             format!("default upload limit per device: {}", describe_rate(req.bytes_per_sec))
         }
         Some(p) => {
@@ -528,11 +575,19 @@ async fn post_limit(State(st): State<Arc<ApiState>>, body: Bytes) -> ApiResult<A
 }
 
 fn describe_rate(bps: u64) -> String {
-    if bps == 0 { "unlimited".into() } else { format!("{}/s", crate::util::format_bytes(bps)) }
+    if bps == 0 {
+        "unlimited".into()
+    } else {
+        format!("{}/s", crate::util::format_bytes(bps))
+    }
 }
 
 async fn post_rescan(State(st): State<Arc<ApiState>>, body: Bytes) -> ApiResult<RescanResponse> {
-    let req: RescanRequest = if body.is_empty() { RescanRequest { folder: None } } else { parse(&body)? };
+    let req: RescanRequest = if body.is_empty() {
+        RescanRequest { folder: None }
+    } else {
+        parse(&body)?
+    };
     let mut changes = 0;
     for f in st.inner.folder_list() {
         if req.folder.as_deref().is_some_and(|id| id != f.row.folder_id) {
@@ -581,12 +636,10 @@ async fn guard(State(st): State<Arc<ApiState>>, req: Request, next: Next) -> Res
         return ApiError(StatusCode::FORBIDDEN, "host not allowed".into()).into_response();
     }
     let changes_state = !matches!(*req.method(), Method::GET | Method::HEAD);
-    if changes_state {
-        if let Some(origin) = headers.get(header::ORIGIN) {
-            let origin = origin.to_str().unwrap_or("");
-            if !st.origins.iter().any(|o| o.eq_ignore_ascii_case(origin)) {
-                return ApiError(StatusCode::FORBIDDEN, "cross-origin request refused".into()).into_response();
-            }
+    if changes_state && let Some(origin) = headers.get(header::ORIGIN) {
+        let origin = origin.to_str().unwrap_or("");
+        if !st.origins.iter().any(|o| o.eq_ignore_ascii_case(origin)) {
+            return ApiError(StatusCode::FORBIDDEN, "cross-origin request refused".into()).into_response();
         }
     }
     if req.uri().path().starts_with("/api/") {
@@ -616,7 +669,11 @@ async fn guard(State(st): State<Arc<ApiState>>, req: Request, next: Next) -> Res
 }
 
 pub fn router(inner: Arc<Inner>, port: u16) -> Router {
-    let hosts = vec![format!("127.0.0.1:{port}"), format!("localhost:{port}"), format!("[::1]:{port}")];
+    let hosts = vec![
+        format!("127.0.0.1:{port}"),
+        format!("localhost:{port}"),
+        format!("[::1]:{port}"),
+    ];
     let origins = hosts.iter().map(|h| format!("http://{h}")).collect();
     let st = Arc::new(ApiState { inner, hosts, origins });
     Router::new()
@@ -648,7 +705,9 @@ pub async fn bind(inner: &Inner) -> Result<TcpListener> {
     if !addr.ip().is_loopback() {
         anyhow::bail!("the API only listens on loopback addresses, not {addr}");
     }
-    TcpListener::bind(addr).await.map_err(|e| anyhow::anyhow!("binding the web UI on {addr}: {e}"))
+    TcpListener::bind(addr)
+        .await
+        .map_err(|e| anyhow::anyhow!("binding the web UI on {addr}: {e}"))
 }
 
 pub async fn serve(inner: Arc<Inner>, listener: TcpListener) -> Result<()> {

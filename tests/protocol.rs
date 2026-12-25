@@ -94,11 +94,19 @@ async fn connect(a: &Identity, b: &Identity, a_to_b: Plan, b_to_a: Plan) -> Ends
         tokio::time::timeout(std::time::Duration::from_secs(5), noise::respond(&mut br, &mut bw, b)),
     );
     let timeout = || NoiseError::Protocol("timed out");
-    Ends { a: ea.unwrap_or_else(|_| Err(timeout())), b: eb.unwrap_or_else(|_| Err(timeout())), a_io: (ar, aw), b_io: (br, bw) }
+    Ends {
+        a: ea.unwrap_or_else(|_| Err(timeout())),
+        b: eb.unwrap_or_else(|_| Err(timeout())),
+        a_io: (ar, aw),
+        b_io: (br, bw),
+    }
 }
 
 fn ping(n: u8) -> Message {
-    Message::IndexRequest { folder: format!("folder-{n}"), since: n as u64 }
+    Message::IndexRequest {
+        folder: format!("folder-{n}"),
+        since: n as u64,
+    }
 }
 
 /// Sends three one-frame messages from the initiator through `plan` and returns what the responder reads.
@@ -162,7 +170,10 @@ async fn altered_handshake_messages_fail() {
         let a = Identity::generate().unwrap();
         let b = Identity::generate().unwrap();
         let ends = connect(&a, &b, a_to_b, b_to_a).await;
-        assert!(ends.a.is_err() || ends.b.is_err(), "altering {what} must break the handshake");
+        assert!(
+            ends.a.is_err() || ends.b.is_err(),
+            "altering {what} must break the handshake"
+        );
     }
 }
 
@@ -252,7 +263,10 @@ async fn an_oversized_message_is_refused_before_allocation() {
     // And the sending side refuses to build one.
     let mut tx = ea.sender(tokio::io::sink());
     let big = vec![0u8; MAX_MESSAGE + 1];
-    assert!(matches!(tx.send_payload(&big, None).await, Err(NoiseError::TooLarge(_))));
+    assert!(matches!(
+        tx.send_payload(&big, None).await,
+        Err(NoiseError::TooLarge(_))
+    ));
 }
 
 #[tokio::test]
@@ -289,8 +303,18 @@ struct PairEnd {
 async fn session(inviter: Identity, joiner: Identity) -> (PairEnd, PairEnd) {
     let ends = connect(&joiner, &inviter, Plan::Pass, Plan::Pass).await;
     let (ej, ei) = (ends.a.unwrap(), ends.b.unwrap());
-    let j = PairEnd { rx: ej.receiver(ends.a_io.0), tx: ej.sender(ends.a_io.1), est: ej, id: joiner };
-    let i = PairEnd { rx: ei.receiver(ends.b_io.0), tx: ei.sender(ends.b_io.1), est: ei, id: inviter };
+    let j = PairEnd {
+        rx: ej.receiver(ends.a_io.0),
+        tx: ej.sender(ends.a_io.1),
+        est: ej,
+        id: joiner,
+    };
+    let i = PairEnd {
+        rx: ei.receiver(ends.b_io.0),
+        tx: ei.sender(ends.b_io.1),
+        est: ei,
+        id: inviter,
+    };
     (i, j)
 }
 
@@ -299,7 +323,17 @@ async fn run_inviter(e: &mut PairEnd, code: &str) -> Result<pairing::Verified, P
         Message::PairHello { name, listen_port } => (name, listen_port),
         _ => return Err(PairError::Unexpected("expected PairHello")),
     };
-    pairing::run_inviter(&mut e.rx, &mut e.tx, &e.est, e.id.public(), "inviter", code, &name, port).await
+    pairing::run_inviter(
+        &mut e.rx,
+        &mut e.tx,
+        &e.est,
+        e.id.public(),
+        "inviter",
+        code,
+        &name,
+        port,
+    )
+    .await
 }
 
 async fn run_joiner(e: &mut PairEnd, code: &str) -> Result<pairing::Verified, PairError> {
@@ -379,7 +413,10 @@ async fn a_man_in_the_middle_with_the_code_shows_different_strings() {
 #[tokio::test]
 async fn a_man_in_the_middle_without_the_code_fails() {
     let (mut real_i, mut fake_j) = session(Identity::generate().unwrap(), Identity::generate().unwrap()).await;
-    let (a, b) = tokio::join!(run_inviter(&mut real_i, "27182818"), run_joiner(&mut fake_j, "00000000"));
+    let (a, b) = tokio::join!(
+        run_inviter(&mut real_i, "27182818"),
+        run_joiner(&mut fake_j, "00000000")
+    );
     assert!(matches!(a, Err(PairError::WrongCode)));
     assert!(b.is_err());
 }
@@ -394,11 +431,21 @@ async fn a_nonce_that_does_not_match_its_commitment_is_refused() {
         let _hello = i.rx.recv().await.unwrap();
         let committed = [1u8; 32];
         let revealed = [2u8; 32];
-        let (state, msg_a) =
-            Spake2::<Ed25519Group>::start_a(&Password::new(code.as_bytes()), &SId::new(&i.id.public().0), &SId::new(&i.est.remote.0));
-        i.tx.send(&Message::PairStart { name: "cheat".into(), commitment: pairing::commitment(&committed), spake: msg_a }, None)
-            .await
-            .unwrap();
+        let (state, msg_a) = Spake2::<Ed25519Group>::start_a(
+            &Password::new(code.as_bytes()),
+            &SId::new(&i.id.public().0),
+            &SId::new(&i.est.remote.0),
+        );
+        i.tx.send(
+            &Message::PairStart {
+                name: "cheat".into(),
+                commitment: pairing::commitment(&committed),
+                spake: msg_a,
+            },
+            None,
+        )
+        .await
+        .unwrap();
         let msg_b = match i.rx.recv().await.unwrap() {
             Message::PairResponse { spake, .. } => spake,
             other => panic!("unexpected {other:?}"),
@@ -406,9 +453,15 @@ async fn a_nonce_that_does_not_match_its_commitment_is_refused() {
         let k = state.finish(&msg_b).unwrap();
         let key = pairing::session_key(&k, &i.est.handshake_hash);
         // Correct key confirmation, but a different nonce than the commitment.
-        i.tx.send(&Message::PairReveal { nonce: revealed, confirm: pairing::confirmation(&key, b"inviter") }, None)
-            .await
-            .unwrap();
+        i.tx.send(
+            &Message::PairReveal {
+                nonce: revealed,
+                confirm: pairing::confirmation(&key, b"inviter"),
+            },
+            None,
+        )
+        .await
+        .unwrap();
     };
     let (_, r) = tokio::join!(cheat, run_joiner(&mut j, code));
     assert!(matches!(r, Err(PairError::BadCommitment)), "{r:?}");
@@ -422,5 +475,8 @@ async fn pairing_keys_are_bound_to_the_session() {
     let h2 = [2u8; 32];
     assert_ne!(pairing::session_key(&k, &h1), pairing::session_key(&k, &h2));
     let key = pairing::session_key(&k, &h1);
-    assert_ne!(pairing::confirmation(&key, b"joiner"), pairing::confirmation(&key, b"inviter"));
+    assert_ne!(
+        pairing::confirmation(&key, b"joiner"),
+        pairing::confirmation(&key, b"inviter")
+    );
 }

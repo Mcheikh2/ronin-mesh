@@ -86,7 +86,11 @@ async fn read_frame<R: AsyncRead + Unpin>(r: &mut R, buf: &mut Vec<u8>) -> Resul
     }
     buf.resize(len, 0);
     r.read_exact(buf).await.map_err(|e| {
-        if e.kind() == std::io::ErrorKind::UnexpectedEof { NoiseError::Closed } else { e.into() }
+        if e.kind() == std::io::ErrorKind::UnexpectedEof {
+            NoiseError::Closed
+        } else {
+            e.into()
+        }
     })?;
     Ok(())
 }
@@ -100,12 +104,22 @@ fn builder(identity: &Identity) -> Result<snow::Builder<'_>, NoiseError> {
 }
 
 fn finish(hs: snow::HandshakeState) -> Result<Established, NoiseError> {
-    let remote = hs.get_remote_static().and_then(PublicKey::from_slice).ok_or(NoiseError::Protocol("no static key"))?;
-    let handshake_hash: [u8; 32] =
-        hs.get_handshake_hash().try_into().map_err(|_| NoiseError::Protocol("handshake hash length"))?;
+    let remote = hs
+        .get_remote_static()
+        .and_then(PublicKey::from_slice)
+        .ok_or(NoiseError::Protocol("no static key"))?;
+    let handshake_hash: [u8; 32] = hs
+        .get_handshake_hash()
+        .try_into()
+        .map_err(|_| NoiseError::Protocol("handshake hash length"))?;
     let initiator = hs.is_initiator();
     let transport = hs.into_stateless_transport_mode().map_err(NoiseError::Handshake)?;
-    Ok(Established { transport: Arc::new(transport), remote, handshake_hash, initiator })
+    Ok(Established {
+        transport: Arc::new(transport),
+        remote,
+        handshake_hash,
+        initiator,
+    })
 }
 
 /// Runs the initiator side: `-> e`, `<- e, ee, s, es`, `-> s, se`.
@@ -161,7 +175,14 @@ pub struct Receiver<R> {
 
 impl<R> Receiver<R> {
     pub fn new(reader: R, transport: Arc<StatelessTransportState>) -> Self {
-        Receiver { reader, transport, nonce: 0, frame: Vec::new(), plain: vec![0u8; MAX_FRAME], wire_bytes: 0 }
+        Receiver {
+            reader,
+            transport,
+            nonce: 0,
+            frame: Vec::new(),
+            plain: vec![0u8; MAX_FRAME],
+            wire_bytes: 0,
+        }
     }
 }
 
@@ -222,7 +243,13 @@ pub struct Sender<W> {
 
 impl<W> Sender<W> {
     pub fn new(writer: W, transport: Arc<StatelessTransportState>) -> Self {
-        Sender { writer, transport, nonce: 0, cipher: vec![0u8; MAX_FRAME], wire_bytes: 0 }
+        Sender {
+            writer,
+            transport,
+            nonce: 0,
+            cipher: vec![0u8; MAX_FRAME],
+            wire_bytes: 0,
+        }
     }
 
     pub fn into_inner(self) -> W {
@@ -289,7 +316,10 @@ mod tests {
     async fn large_messages_are_fragmented_and_reassembled() {
         let (ea, eb, _, _) = pair().await;
         let mut wire = Vec::new();
-        let msg = Message::ChunkData { id: 1, data: (0..300_000u32).map(|i| i as u8).collect() };
+        let msg = Message::ChunkData {
+            id: 1,
+            data: (0..300_000u32).map(|i| i as u8).collect(),
+        };
         let mut s = ea.sender(&mut wire);
         let used = s.send(&msg, None).await.unwrap();
         assert!(used as usize > 300_000 && used as usize == wire.len());
