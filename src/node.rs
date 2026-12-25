@@ -64,6 +64,8 @@ pub struct FolderRt {
     /// (files, bytes) still needed from peers, refreshed by the puller.
     pub need: Mutex<(u64, u64)>,
     pub last_error: Mutex<Option<String>>,
+    /// Scans finished since the device started (shown in the API; a test counts them).
+    pub scans: AtomicU64,
 }
 
 /// One authenticated connection to a paired device.
@@ -453,6 +455,7 @@ pub fn start_folder(inner: &Arc<Inner>, row: FolderRow) -> Result<Arc<FolderRt>>
         changed,
         need: Mutex::new((0, 0)),
         last_error: Mutex::new(None),
+        scans: AtomicU64::new(0),
     });
     inner
         .folders
@@ -551,6 +554,7 @@ pub async fn run_scan(inner: &Arc<Inner>, folder: &Arc<FolderRt>) -> Result<scan
 pub async fn scan_locked(inner: &Arc<Inner>, folder: &Arc<FolderRt>) -> Result<scan::ScanOutcome> {
     let inner2 = inner.clone();
     let folder_id = folder.row.folder_id.clone();
+    let started = Instant::now();
     let outcome = tokio::task::spawn_blocking(move || {
         let row = inner2
             .db
@@ -566,6 +570,14 @@ pub async fn scan_locked(inner: &Arc<Inner>, folder: &Arc<FolderRt>) -> Result<s
         )
     })
     .await??;
+    folder.scans.fetch_add(1, Ordering::Relaxed);
+    debug!(
+        folder = %folder.row.folder_id,
+        changes = outcome.changes.len(),
+        unchanged = outcome.unchanged,
+        ms = started.elapsed().as_millis() as u64,
+        "scan finished"
+    );
     *folder.last_error.lock().expect("error lock") = None;
     if !outcome.changes.is_empty() {
         let now = now_ms();

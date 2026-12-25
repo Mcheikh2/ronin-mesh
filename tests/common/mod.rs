@@ -32,8 +32,10 @@ pub fn ports_lock() -> MutexGuard<'static, ()> {
     PORTS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-pub fn exe() -> &'static str {
-    env!("CARGO_BIN_EXE_ronin-mesh")
+/// The daemon under test: this build, or the program named by `RONIN_MESH_BIN` (used only by the
+/// measurement tests, to run an earlier release on the same workload for comparison).
+pub fn exe() -> String {
+    std::env::var("RONIN_MESH_BIN").unwrap_or_else(|_| env!("CARGO_BIN_EXE_ronin-mesh").to_string())
 }
 
 /// A fresh scratch directory for one test.

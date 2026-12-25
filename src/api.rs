@@ -80,6 +80,9 @@ pub struct FolderView {
     pub need_files: u64,
     pub need_bytes: u64,
     pub error: Option<String>,
+    /// Scans of the folder finished since the device started.
+    #[serde(default)]
+    pub scans: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -349,6 +352,7 @@ pub fn state_view(inner: &Inner) -> StateView {
                 need_files,
                 need_bytes,
                 error: f.last_error.lock().expect("error lock").clone(),
+                scans: f.scans.load(std::sync::atomic::Ordering::Relaxed),
             }
         })
         .collect();

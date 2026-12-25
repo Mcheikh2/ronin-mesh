@@ -123,6 +123,7 @@ fn rank(a: &FileEntry, b: &FileEntry) -> std::cmp::Ordering {
 }
 
 fn compute_needs(inner: &Inner, folder: &FolderRt) -> Result<Vec<Need>> {
+    let started = Instant::now();
     let fid = &folder.row.folder_id;
     let local: HashMap<String, FileRow> = inner
         .db
@@ -131,7 +132,9 @@ fn compute_needs(inner: &Inner, folder: &FolderRt) -> Result<Vec<Need>> {
         .map(|r| (r.entry.path.clone(), r))
         .collect();
     let mut by_path: BTreeMap<String, Vec<(DeviceId, FileEntry)>> = BTreeMap::new();
+    let mut remote_count = 0usize;
     for (dev, e) in inner.db.remote_entries(fid)? {
+        remote_count += 1;
         by_path.entry(e.path.clone()).or_default().push((dev, e));
     }
     let mut needs = Vec::new();
@@ -165,6 +168,14 @@ fn compute_needs(inner: &Inner, folder: &FolderRt) -> Result<Vec<Need>> {
     let files = needs.iter().filter(|n| !n.remote.deleted).count() as u64;
     let bytes = needs.iter().filter(|n| !n.remote.deleted).map(|n| n.remote.size).sum();
     *folder.need.lock().expect("need lock") = (files, bytes);
+    debug!(
+        folder = %fid,
+        local = local.len(),
+        remote = remote_count,
+        needs = needs.len(),
+        ms = started.elapsed().as_millis() as u64,
+        "needs computed"
+    );
     Ok(needs)
 }
 
@@ -189,6 +200,8 @@ pub async fn puller_loop(inner: Arc<Inner>, folder: Arc<FolderRt>) {
             };
             cleanup_stale_transfers(&inner, &folder, &needs);
             let mut progressed = false;
+            let round_started = Instant::now();
+            let round_needs = needs.len();
             for need in needs {
                 if inner.is_shutting_down() {
                     return;
@@ -210,6 +223,14 @@ pub async fn puller_loop(inner: Arc<Inner>, folder: Arc<FolderRt>) {
                         *folder.last_error.lock().expect("error lock") = Some(format!("{path}: {e:#}"));
                     }
                 }
+            }
+            if round_needs > 0 {
+                debug!(
+                    folder = %folder.row.folder_id,
+                    needs = round_needs,
+                    ms = round_started.elapsed().as_millis() as u64,
+                    "pull round finished"
+                );
             }
             if !progressed {
                 break;
@@ -943,6 +964,8 @@ async fn download(
         #[allow(clippy::type_complexity)]
         let mut set: JoinSet<Result<([u8; 32], Vec<u8>, DeviceId)>> = JoinSet::new();
         let mut last_ack = Instant::now();
+        let mut stats = FlushStats::default();
+        let loop_started = Instant::now();
         loop {
             while set.len() < WINDOW {
                 let Some(h) = queue.pop_front() else { break };
@@ -957,14 +980,14 @@ async fn download(
                 Ok(x) => x,
                 Err(e) => {
                     set.abort_all();
-                    flush_acks(inner, &file, &fid, &hash, &mut acks)?;
+                    flush_acks(inner, &file, &fid, &hash, &mut acks, &mut stats)?;
                     return Err(e);
                 }
             };
             let len = target.chunks[groups[&h][0]].len;
             if data.len() != len as usize || hash_bytes(&data) != h {
                 set.abort_all();
-                flush_acks(inner, &file, &fid, &hash, &mut acks)?;
+                flush_acks(inner, &file, &fid, &hash, &mut acks, &mut stats)?;
                 bail!("{from} sent a chunk that does not match its hash; refused");
             }
             source.get_or_insert(from);
@@ -979,11 +1002,20 @@ async fn download(
                 p.done = done_bytes;
             });
             if acks.len() >= ACK_EVERY_CHUNKS || last_ack.elapsed() >= ACK_EVERY {
-                flush_acks(inner, &file, &fid, &hash, &mut acks)?;
+                flush_acks(inner, &file, &fid, &hash, &mut acks, &mut stats)?;
                 last_ack = Instant::now();
             }
         }
-        flush_acks(inner, &file, &fid, &hash, &mut acks)?;
+        flush_acks(inner, &file, &fid, &hash, &mut acks, &mut stats)?;
+        debug!(
+            path = %target.path,
+            fetched,
+            ms = loop_started.elapsed().as_millis() as u64,
+            flushes = stats.flushes,
+            flush_ms = stats.total.as_millis() as u64,
+            flush_max_ms = stats.max.as_millis() as u64,
+            "chunks fetched"
+        );
     }
 
     // 4. Verify the whole file before it may replace anything.
@@ -1017,14 +1049,34 @@ async fn download(
     })
 }
 
-fn flush_acks(inner: &Inner, file: &Arc<File>, fid: &str, hash: &[u8; 32], acks: &mut Vec<u32>) -> Result<()> {
+/// Time the request loop spent flushing acknowledgements in one download (for the debug log).
+#[derive(Default)]
+struct FlushStats {
+    flushes: u32,
+    total: Duration,
+    max: Duration,
+}
+
+fn flush_acks(
+    inner: &Inner,
+    file: &Arc<File>,
+    fid: &str,
+    hash: &[u8; 32],
+    acks: &mut Vec<u32>,
+    stats: &mut FlushStats,
+) -> Result<()> {
     if acks.is_empty() {
         return Ok(());
     }
+    let started = Instant::now();
     tokio::task::block_in_place(|| -> Result<()> {
         file.sync_data()?;
         inner.db.ack_chunks(fid, hash, acks)
     })?;
+    let took = started.elapsed();
+    stats.flushes += 1;
+    stats.total += took;
+    stats.max = stats.max.max(took);
     acks.clear();
     Ok(())
 }
