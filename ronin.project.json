@@ -4,39 +4,214 @@
   "code": "S08",
   "category": "software",
   "tagline": "Peer-to-peer folder sync between your own devices, drawn as a transit map.",
-  "description": "A peer-to-peer file synchronisation daemon, CLI and local web UI written in Rust. Devices pair with a short code and a short authentication string, talk over Noise-encrypted links, split files into content-defined chunks so an edit re-sends only what changed, keep concurrent edits as both versions, resume interrupted transfers chunk by chunk, respect a bandwidth limit per peer and record every change in a history.",
+  "description": "A peer-to-peer file synchronisation daemon, CLI and local web UI in one Rust binary. Devices pair with an 8-digit code and a six-digit short authentication string compared on both screens, talk over Noise-encrypted links, split files into content-defined chunks so an edit re-sends only what changed, keep both versions of a concurrent edit and let you choose, resume interrupted transfers chunk by chunk, hold an upload limit per device, find each other through discovery beacons and record every change in a history.",
   "problem": "Keeping folders in step across your own machines without a cloud account, while being able to see what moved, what conflicted and why.",
-  "audience": "People and small teams who want to sync folders between their own computers on a local network without a third-party server.",
-  "differentiation": "To be sharpened by research (research/ronin-mesh.md).",
-  "stack": ["Rust", "tokio", "snow (Noise)", "blake3", "fastcdc", "rusqlite", "notify", "axum"],
-  "license": "Apache-2.0",
-  "roles": ["Rust engineer", "Network engineer", "Security engineer", "Product designer"],
-  "status": "incomplete",
-  "status_note": "Started 2026-12-25. Plan: research; architecture; Rust core (chunking, hashing, version vectors, conflicts, token bucket, Noise sessions, pairing); daemon with sync engine, discovery and web UI; CLI; unit, protocol and multi-node tests; measurements; screenshots; docs; release zip.",
-  "working": [],
-  "missing": [
-    "device pairing",
-    "encrypted communication",
-    "file hashing",
-    "incremental synchronization",
-    "conflict resolution",
-    "transfer resumption",
-    "bandwidth limits",
-    "local network discovery",
-    "synchronization history"
+  "audience": "People and small teams who sync folders between a few of their own computers on one network and want to see what happened; Rust developers who want a small, readable sync engine.",
+  "differentiation": "Research (research/ronin-mesh.md) found two long-standing complaints about Syncthing, the reference: conflicts are invisible and cannot be resolved in its UI, and pairing means copying a 56-character device ID (its own docs propose short IDs with Bluetooth-style confirmation). Ronin Mesh pairs with a one-time code plus a six-digit check on both screens, lists every conflict on every device with keep-current / keep-copy / keep-both, and shows sync as a transit map and a timeline with bytes transferred versus reused. It does not match Syncthing on NAT traversal, relays, global discovery, mobile apps or field maturity.",
+  "stack": [
+    "Rust",
+    "tokio",
+    "snow (Noise)",
+    "spake2",
+    "blake3",
+    "fastcdc",
+    "rusqlite (bundled SQLite)",
+    "notify",
+    "axum",
+    "clap",
+    "vanilla JavaScript + SVG web UI",
+    "Public Sans"
   ],
-  "untested": [],
-  "known_limitations": [],
-  "dependencies": [],
-  "install": "not written yet",
-  "launch": "not written yet",
-  "test_command": "not written yet",
-  "build": { "ran": false, "ok": false, "command": "", "artifact": null, "date": "" },
-  "tests": { "ran": false, "passed": 0, "failed": 0, "skipped": 0, "command": "", "log": "tests/last-run.txt", "date": "" },
-  "screenshots": [],
-  "performance": [],
+  "license": "Apache-2.0",
+  "roles": [
+    "Rust engineer",
+    "Network engineer",
+    "Security engineer",
+    "Product designer"
+  ],
+  "status": "alpha",
+  "status_note": "All nine required features are implemented and exercised by automated tests (80 Rust tests and a 24-check browser test, all passing in tests/last-run.txt), a CLI example runs three devices, and a Windows x64 release zip was built and started. Everything was tested on one Windows 11 machine with every device on 127.0.0.1: syncing between physical machines, LAN multicast discovery, Linux and macOS were never run, and nothing is security-audited.",
+  "working": [
+    "device pairing: 8-digit one-time code (SPAKE2 inside Noise, key confirmation bound to the handshake) and a six-digit short authentication string confirmed on both devices; from the CLI (pair invite / join / confirm <digits>), the API and the web UI dialog (tests/protocol.rs, tests/api_boundaries.rs, tests/e2e.rs, tests/ui/ui_e2e.mjs, examples/three-devices.sh)",
+    "encrypted communication: Noise_XX_25519_ChaChaPoly_BLAKE2s with long-term device keys; tampered, replayed, reordered and dropped frames and altered handshakes are refused; oversized messages refused before allocation (tests/protocol.rs, 17 tests)",
+    "file hashing: BLAKE3 per chunk and per file; forged chunks refused, real ones accepted (unit tests, tests/peer_boundaries.rs)",
+    "incremental synchronization: FastCDC chunks and incremental index exchange; 100 bytes inserted into a 4 MiB file transferred 35,837 bytes and reused 4,158,567; a rename transferred 0 bytes of content (tests/e2e.rs)",
+    "conflict resolution: concurrent edits keep both versions under a deterministic rule, the conflict is listed on every device and resolved with keep-current, keep-copy or keep-both from the CLI, API or web UI; an edit beats a concurrent deletion (tests/e2e.rs, tests/ui/ui_e2e.mjs)",
+    "transfer resumption: a receiver killed a third of the way through a 48 MiB file resumed from 16,575,900 acknowledged bytes; between 587,464 and 699,196 bytes were sent twice (tests/e2e.rs)",
+    "bandwidth limits: token bucket per device or as a default, changed live; 12 MiB at a 2 MiB/s limit ran at 100.7 % of the limit, and the browser test measured 0.986 MiB/s against 1 MiB/s (tests/e2e.rs, tests/ui/ui_e2e.mjs)",
+    "local network discovery over loopback UDP beacons: devices see each other and pair by device id (tests/e2e.rs, examples/three-devices.sh)",
+    "synchronization history: every change, decision, connection and refusal with bytes transferred, reused and resumed, in the CLI, API and web UI timeline (tests/e2e.rs, tests/ui/ui_e2e.mjs, docs/screenshots/04-history.png)",
+    "two and three devices end to end: create, modify, rename, delete; files relayed through a common peer; syncing continues when one device is gone (tests/e2e.rs, examples/three-devices.sh)",
+    "local API protection: bearer token, Host and Origin checks, strict Content-Security-Policy, loopback-only addresses, clear errors for 20 kinds of invalid input (tests/api_boundaries.rs)",
+    "hostile peers: unpaired devices get nothing; 20 hostile paths refused; a device reads only folders shared with it (tests/peer_boundaries.rs)",
+    "a missing or unmounted folder is reported and never turned into deletions (tests/e2e.rs)",
+    "web UI: transit map with one lane per folder and moving transfer markers, pairing dialog, conflict cards, history timeline, bandwidth charts with offline gaps, share and limit forms; keyboard order, visible focus, accessible names and text contrast checked (tests/ui/ui_e2e.mjs)",
+    "release zip built from the final commit and started from builds/ronin-mesh/ (builds/ronin-mesh/BUILD.txt)"
+  ],
+  "missing": [],
+  "untested": [
+    "syncing between two physical machines over a real network: every test runs all devices on 127.0.0.1",
+    "LAN multicast discovery (written, never run: discovery traffic on the real network is not allowed on the build machine)",
+    "Linux and macOS builds and runs",
+    "the GitHub Actions workflow in .github/workflows/ci.yml (written, never run)",
+    "screen readers, 200 % zoom and narrow windows in the web UI",
+    "folders with 100,000 or more files, and memory with many devices",
+    "the periodic-scan fallback when the file watcher is unavailable"
+  ],
+  "known_limitations": [
+    "no NAT traversal, relays or global discovery: devices must reach each other directly",
+    "files are fetched one at a time, so many small files are slow (about 7 ms per 4 KiB file over loopback)",
+    "empty directories, permissions, extended attributes and symbolic links are not synced; no ignore patterns",
+    "a rename is recorded as a new file plus a deletion (content reused, not re-sent)",
+    "the device key and API token are plain files protected only by the home directory's permissions",
+    "not security-audited; spake2 0.4.0 states it has never been independently audited",
+    "conflict-copy names carry the time in UTC",
+    "Windows x64 is the only prebuilt release, and it is unsigned"
+  ],
+  "dependencies": [
+    "none at run time: one binary with SQLite compiled in; the web UI needs a browser",
+    "building: Rust 1.91 or newer (tested with 1.100.1) and a C compiler for the bundled SQLite",
+    "UI test only: playwright-core and an installed Google Chrome"
+  ],
+  "install": "Windows x64: unzip builds/ronin-mesh/ronin-mesh-0.1.0-windows-x64.zip and check it against SHA256SUMS.txt. From source: git clone <repository> ronin-mesh && cd ronin-mesh && cargo build --release",
+  "launch": "ronin-mesh init --name laptop && ronin-mesh daemon   (in another terminal: ronin-mesh ui-url, then open the printed http://127.0.0.1:47220/#token=... address)",
+  "test_command": "bash scripts/run-all-tests.sh   (cargo test; cargo build --release; cargo test --release --test e2e -- --include-ignored measure; node tests/ui/ui_e2e.mjs --bin target/release/ronin-mesh.exe)",
+  "build": {
+    "ran": true,
+    "ok": true,
+    "command": "cargo build --release",
+    "artifact": "builds/ronin-mesh/ronin-mesh-0.1.0-windows-x64.zip",
+    "date": "2026-12-25"
+  },
+  "tests": {
+    "ran": true,
+    "passed": 104,
+    "failed": 0,
+    "skipped": 0,
+    "command": "bash scripts/run-all-tests.sh --shots docs/screenshots",
+    "log": "tests/last-run.txt",
+    "date": "2026-12-25"
+  },
+  "screenshots": [
+    {
+      "file": "docs/screenshots/01-pairing-sas.png",
+      "caption": "Pairing: alpha's dialog shows the six digits while charlie, joining from its CLI, shows the same six",
+      "kind": "browser",
+      "command": "CHROME_PATH=\"C:/Program Files/Google/Chrome/Application/chrome.exe\" node tests/ui/ui_e2e.mjs --bin target/release/ronin-mesh.exe --shots docs/screenshots"
+    },
+    {
+      "file": "docs/screenshots/02-network-syncing.png",
+      "caption": "The network as a transit map: devices as stations, three folders as coloured lines in their own lanes, markers moving where chunks travel, the open conflict as a red diamond",
+      "kind": "browser",
+      "command": "CHROME_PATH=\"C:/Program Files/Google/Chrome/Application/chrome.exe\" node tests/ui/ui_e2e.mjs --bin target/release/ronin-mesh.exe --shots docs/screenshots"
+    },
+    {
+      "file": "docs/screenshots/03-conflict.png",
+      "caption": "A conflict on notes/plan.md: the version that keeps the name, the conflict copy, and the three choices",
+      "kind": "browser",
+      "command": "CHROME_PATH=\"C:/Program Files/Google/Chrome/Application/chrome.exe\" node tests/ui/ui_e2e.mjs --bin target/release/ronin-mesh.exe --shots docs/screenshots"
+    },
+    {
+      "file": "docs/screenshots/04-history.png",
+      "caption": "History timeline: pairing, connections, edits, the conflict and received files with bytes transferred",
+      "kind": "browser",
+      "command": "CHROME_PATH=\"C:/Program Files/Google/Chrome/Application/chrome.exe\" node tests/ui/ui_e2e.mjs --bin target/release/ronin-mesh.exe --shots docs/screenshots"
+    },
+    {
+      "file": "docs/screenshots/05-bandwidth-limit.png",
+      "caption": "Upload to bravo held at its 1 MiB/s limit during a 64 MiB transfer; the grey band is the time bravo was offline",
+      "kind": "browser",
+      "command": "CHROME_PATH=\"C:/Program Files/Google/Chrome/Application/chrome.exe\" node tests/ui/ui_e2e.mjs --bin target/release/ronin-mesh.exe --shots docs/screenshots"
+    },
+    {
+      "file": "docs/screenshots/06-folder-receiving.png",
+      "caption": "Bravo's own page while it receives the 64 MiB file: progress, bytes transferred and reused",
+      "kind": "browser",
+      "command": "CHROME_PATH=\"C:/Program Files/Google/Chrome/Application/chrome.exe\" node tests/ui/ui_e2e.mjs --bin target/release/ronin-mesh.exe --shots docs/screenshots"
+    },
+    {
+      "file": "docs/screenshots/07-three-devices-cli.png",
+      "caption": "Three devices from the command line: pairing by code and by discovered id, files relayed through bravo, a 16-byte edit costing one chunk, status and history",
+      "kind": "terminal",
+      "command": "node \"$RONIN_ROOT/tools/termshot.mjs\" --out docs/screenshots/07-three-devices-cli.png --cwd . --title \"ronin-mesh: three devices from the command line\" --width 1180 --max-lines 80 -- bash examples/three-devices.sh"
+    }
+  ],
+  "performance": [
+    {
+      "metric": "bytes transferred for 100 bytes inserted into a 4 MiB file",
+      "value": "35,837 bytes transferred, 4,158,567 bytes reused",
+      "method": "tests/e2e.rs two_devices_create_modify_rename_delete, receiver's history line, loopback, debug build",
+      "date": "2026-12-25"
+    },
+    {
+      "metric": "bytes transferred for a renamed file",
+      "value": "0 bytes of content",
+      "method": "tests/e2e.rs two_devices_create_modify_rename_delete",
+      "date": "2026-12-25"
+    },
+    {
+      "metric": "bytes sent twice after the receiver is killed mid-transfer",
+      "value": "between 587,464 and 699,196 bytes of a 50,331,648-byte file; 16,575,900 bytes reused from the partial file",
+      "method": "tests/e2e.rs a_transfer_resumes_after_the_receiver_is_killed (upload held at 8 MiB/s, process killed at one third)",
+      "date": "2026-12-25"
+    },
+    {
+      "metric": "achieved rate under a 2 MiB/s upload limit",
+      "value": "2,110,873 B/s (100.7 % of the limit) for 12 MiB",
+      "method": "tests/e2e.rs the_upload_limit_holds: file size over the time from transfer start to completion on the receiver",
+      "date": "2026-12-25"
+    },
+    {
+      "metric": "achieved rate under a 1 MiB/s upload limit (web UI test)",
+      "value": "0.986 MiB/s mean over 75 half-second samples",
+      "method": "tests/ui/ui_e2e.mjs, release build, 64 MiB file",
+      "date": "2026-12-25"
+    },
+    {
+      "metric": "throughput, one 256 MiB file",
+      "value": "169.0 MiB/s (an earlier run the same day: 111.0 MiB/s)",
+      "method": "tests/e2e.rs measure_throughput_memory_and_startup, release build, both devices on one machine over loopback",
+      "date": "2026-12-25"
+    },
+    {
+      "metric": "throughput, 1,000 files of 4 KiB plus the 256 MiB file",
+      "value": "29.1 MiB/s overall, 8.92 s for 272,531,456 bytes (earlier run: 17.0 MiB/s)",
+      "method": "same test",
+      "date": "2026-12-25"
+    },
+    {
+      "metric": "indexing 1,000 files of 4 KiB plus a 256 MiB file",
+      "value": "1.33 s (earlier run: 1.93 s)",
+      "method": "same test, from add-folder to the folder-indexed history event",
+      "date": "2026-12-25"
+    },
+    {
+      "metric": "peak memory while syncing that set",
+      "value": "sender 20,152,320 bytes, receiver 23,089,152 bytes (PeakWorkingSet64); 10,895,360 bytes after start",
+      "method": "same test, PowerShell Get-Process",
+      "date": "2026-12-25"
+    },
+    {
+      "metric": "daemon start to ready, empty index",
+      "value": "3 to 4 ms (earlier run: 6 to 8 ms)",
+      "method": "time printed by the daemon from Node::start to the API socket bound; process creation not included",
+      "date": "2026-12-25"
+    }
+  ],
   "blockers": [],
-  "next_milestones": ["research", "architecture", "core library", "daemon and sync engine", "web UI", "tests", "screenshots", "docs", "release"],
-  "review": { "verdict": "not reviewed", "by": "", "date": "", "open_issues": [] },
+  "next_milestones": [
+    "run the end-to-end suite between two physical machines and test LAN multicast discovery",
+    "Linux and macOS builds in CI",
+    "fetch several small files at once",
+    "ignore patterns and empty directories",
+    "protect the device key with the OS key store or a passphrase",
+    "an independent security review of pairing and the peer boundary"
+  ],
+  "review": {
+    "verdict": "not reviewed",
+    "by": "",
+    "date": "",
+    "open_issues": []
+  },
   "updated": "2026-12-25"
 }

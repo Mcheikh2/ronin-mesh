@@ -158,8 +158,20 @@ behind each security boundary: [SECURITY.md](SECURITY.md).
 
 ## Measured
 
-Measured numbers, with the method and the date, are in [docs/MEASUREMENTS.md](docs/MEASUREMENTS.md).
-All of them are from one machine over loopback.
+On one Windows 11 machine over loopback, on 2026-12-25 (method and the full tables in
+[docs/MEASUREMENTS.md](docs/MEASUREMENTS.md); the raw output is in `tests/last-run.txt`):
+
+| What | Result |
+|---|---|
+| 100 bytes inserted into a 4 MiB file | 35,837 bytes transferred, 4,158,567 reused |
+| A renamed file | 0 bytes of content transferred |
+| Receiver killed a third of the way through 48 MiB | 16,575,900 bytes kept from the partial file; 0.59 to 0.70 MB sent twice |
+| 12 MiB with a 2 MiB/s upload limit | 100.7 % of the limit |
+| One 256 MiB file (release build) | 169.0 MiB/s in the final run, 111.0 MiB/s in an earlier run |
+| 1,000 files of 4 KiB plus the 256 MiB file | 29.1 MiB/s overall (17.0 MiB/s earlier): small files are slow |
+| Peak memory while syncing them | 19.2 MiB sender, 22.0 MiB receiver |
+
+These are loopback numbers with both devices on one machine; nothing was measured over a real network.
 
 ## Tests
 
