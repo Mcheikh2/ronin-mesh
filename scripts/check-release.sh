@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Checks a release folder made by scripts/release.sh by starting the packaged binary from it:
+# Checks a release folder made by scripts/release.sh by starting the packaged binary unpacked from its zip:
 #   1. SHA256SUMS.txt matches the zip
-#   2. the zip is unpacked next to it and ronin-mesh.exe --version runs
+#   2. the zip is unpacked into a scratch folder (.scratch/release-unpacked/) and ronin-mesh.exe --version runs
 #   3. one device: init, daemon, the web UI page, the API with and without the token, stop
 #   4. examples/three-devices.sh with the unpacked binary (pairing, relayed sync, history)
 # then removes the unpacked folder and appends the results to BUILD.txt.
@@ -24,10 +24,12 @@ note() { echo "$*" | tee -a "$log"; }
 note "check of $zip, $(date -u '+%Y-%m-%d %H:%M:%S') UTC"
 (cd "$out" && sha256sum -c SHA256SUMS.txt) | tee -a "$log"
 
-rm -rf "${out:?}/$name"
-py -3 -c "import sys, zipfile; zipfile.ZipFile(sys.argv[1]).extractall(sys.argv[2])" "$out/$zip" "$out"
-X="$out/$name/ronin-mesh.exe"
-note "unpacked: $(cd "$out/$name" && ls | tr '\n' ' ')"
+unpacked="$here/.scratch/release-unpacked"
+rm -rf "$unpacked"
+mkdir -p "$unpacked"
+py -3 -c "import sys, zipfile; zipfile.ZipFile(sys.argv[1]).extractall(sys.argv[2])" "$out/$zip" "$unpacked"
+X="$unpacked/$name/ronin-mesh.exe"
+note "unpacked into a scratch folder: $(cd "$unpacked/$name" && ls | tr '\n' ' ')"
 note "--version: $("$X" --version)"
 
 # One device from the unpacked binary.
@@ -77,7 +79,7 @@ if [ $three -ne 0 ]; then
   exit 1
 fi
 
-rm -rf "${out:?}/$name"
+rm -rf "$unpacked"
 note "unpacked folder removed; all checks passed"
 {
   echo
