@@ -979,3 +979,62 @@ async fn names_an_earlier_version_accepted_are_skipped_and_the_rest_syncs() {
     server.abort();
     node.stop();
 }
+
+/// Not a check: the scene of `docs/screenshots/08-name-clash.png`. A device on a case-sensitive file
+/// system offers `Plan.md` and `plan.md` (two files there), `Budget.xlsx` next to the `budget.xlsx`
+/// this device has, and `report.txt`. The page then shows two name clashes and the files waiting. With
+/// `RONIN_SHOT_DIR` set, the test writes the device's home folder to `<dir>/home.txt` and keeps both
+/// devices running until `<dir>/done` exists (at most 10 minutes). Run with
+/// `cargo test --release --test peer_boundaries -- --ignored --nocapture screenshot_scene_name_clash`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore]
+async fn screenshot_scene_name_clash() {
+    let _p = ports_lock();
+    let dir = scratch("shot-name-clash");
+    let mut node = Node::init(&dir, 0, "alpha", &["--discovery", "off"]);
+    node.start();
+    node.write("budget.xlsx", b"quarterly budget, kept on alpha\n");
+    node.write("notes.txt", b"meeting notes\n");
+    block(|| node.add_folder("docs"));
+    let peer = Fake::new("linux-box");
+    peer.pair(&node).await;
+    let names = ["Plan.md", "plan.md", "Budget.xlsx", "report.txt"];
+    let text = |name: &str| format!("{name} as written on linux-box\n").into_bytes();
+    let entries = names.iter().map(|n| peer.entry(n, &text(n))).collect();
+    let contents: Vec<Vec<u8>> = names.iter().map(|n| text(n)).collect();
+    let (mut rx, mut tx, _) = peer.connect(&node, vec![announce("docs")]).await;
+    until(&mut rx, 5, |m| matches!(m, Message::IndexRequest { .. }))
+        .await
+        .unwrap();
+    tx.send(
+        &Message::IndexUpdate {
+            folder: "docs".into(),
+            index_id: 1,
+            max_sequence: 1,
+            entries,
+        },
+        None,
+    )
+    .await
+    .unwrap();
+    let server = serve(rx, tx, &contents, Arc::new(Mutex::new(Vec::new())));
+    block(|| {
+        wait_until("report.txt arrives", Duration::from_secs(30), || {
+            node.read("report.txt").is_some()
+        });
+        if ignores_case(&node.data) {
+            wait_until("two name clashes", Duration::from_secs(30), || {
+                node.conflicts(false).len() == 2
+            });
+        }
+    });
+    if let Ok(shots) = std::env::var("RONIN_SHOT_DIR") {
+        let shots = std::path::PathBuf::from(shots);
+        std::fs::create_dir_all(&shots).unwrap();
+        std::fs::write(shots.join("home.txt"), node.home.to_string_lossy().as_bytes()).unwrap();
+        let done = shots.join("done");
+        block(|| wait_until("the screenshots are taken", Duration::from_secs(600), || done.exists()));
+    }
+    server.abort();
+    node.stop();
+}

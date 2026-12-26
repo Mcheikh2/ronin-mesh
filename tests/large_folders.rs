@@ -337,7 +337,8 @@ fn secs(d: Duration) -> String {
 
 /// The parts of a large folder's work measured in-process (no daemons, no ports): the first scan,
 /// unchanged scans, storing a peer's index of the folder, and what one round of the puller reads
-/// (every local and every remote entry). `LARGE_PROFILE_N` picks the folder (default 100,000).
+/// (0.1.1: every local and every remote entry; since 0.2.0: only the paths whose versions differ).
+/// `LARGE_PROFILE_N` picks the folder (default 100,000).
 #[test]
 #[ignore]
 fn profile_large_folder() {
@@ -395,7 +396,8 @@ fn profile_large_folder() {
         "{tag}: storing a peer's index of the folder ({batches} updates): {}",
         secs(t.elapsed())
     ));
-    // What one round of the puller reads before it compares anything.
+    // What a round of the puller of 0.1.1 read before it compared anything: every local and every
+    // remote entry (kept for comparison with that release's profile).
     let t = Instant::now();
     let local = db.files("big").unwrap().len();
     let t_local = t.elapsed();
@@ -412,6 +414,18 @@ fn profile_large_folder() {
         secs(t_totals),
         totals.0
     ));
+    // What a round of the puller reads since 0.2.0 when nothing differs: only the paths where the
+    // peer's version is not the local one (none here), found by one query.
+    for label in ["first", "second"] {
+        let t = Instant::now();
+        let (local, remote) = db.need_candidates("big").unwrap();
+        record(&format!(
+            "{tag}: a pull round of this build with nothing to fetch ({label}): {} local and {} remote candidates in {}",
+            local.len(),
+            remote.len(),
+            secs(t.elapsed())
+        ));
+    }
     drop(db);
     let _ = fs::remove_dir_all(&dir);
 }
