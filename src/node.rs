@@ -88,6 +88,9 @@ pub struct FolderRt {
     /// Serialises scanning and applying changes to the folder.
     pub lock: tokio::sync::Mutex<()>,
     pub wake_puller: Notify,
+    /// Set when a paired device connects: what failed while it was away (its files could not be
+    /// fetched) is tried again at once instead of after each path's retry delay.
+    pub retry_now: AtomicBool,
     pub scan_requested: Notify,
     /// Current highest local sequence number; index pushers wait on it.
     pub changed: watch::Sender<u64>,
@@ -129,6 +132,9 @@ pub struct PeerConn {
     pub announced: Mutex<Vec<FolderAnnounce>>,
     /// When a chunk of each folder was last sent to this peer (for the UI's map).
     pub sent_folders: Mutex<HashMap<String, Instant>>,
+    /// Index entries skipped on this connection for names an earlier version accepted; the first such
+    /// update is written to the history, later ones only to the debug log.
+    pub skipped_entries: AtomicU64,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -490,6 +496,7 @@ pub fn start_folder(inner: &Arc<Inner>, row: FolderRow) -> Result<Arc<FolderRt>>
         row,
         lock: tokio::sync::Mutex::new(()),
         wake_puller: Notify::new(),
+        retry_now: AtomicBool::new(false),
         scan_requested: Notify::new(),
         changed,
         need: Mutex::new((0, 0)),
@@ -1000,6 +1007,7 @@ async fn run_peer(
         requested: Mutex::new(HashSet::new()),
         announced: Mutex::new(Vec::new()),
         sent_folders: Mutex::new(HashMap::new()),
+        skipped_entries: AtomicU64::new(0),
     });
     // Two simultaneous connections: both devices keep the one dialled by the smaller device id.
     {
@@ -1015,6 +1023,13 @@ async fn run_peer(
         conns.insert(peer.device_id.clone(), conn.clone());
     }
     info!(peer = %peer.device_id, name = %peer.name, %addr, dialed, "connected");
+    // Files that could not be fetched while this device was away are tried again now; before, the
+    // puller waited out each path's retry delay (8.0 s from a sender's crash to the finished file in
+    // the review's test, for a transfer that takes under 3 s).
+    for f in inner.folder_list() {
+        f.retry_now.store(true, Ordering::Relaxed);
+        f.wake_puller.notify_one();
+    }
     {
         // Remember where the peer listens (its source IP with the port it announced).
         let listen = hello.1.map(|port| SocketAddr::new(addr.ip(), port).to_string());
@@ -1278,22 +1293,51 @@ fn handle_index_update(
     if entries.len() > MAX_ENTRIES_PER_UPDATE {
         bail!("index update with {} entries", entries.len());
     }
-    for e in &entries {
-        if let Err(why) = validate_entry(e) {
-            inner.history(HistoryEvent {
-                kind: "index-refused".into(),
-                folder: Some(folder.to_string()),
-                device_id: Some(conn.device_id.to_string()),
-                device_name: Some(inner.peer_name(&conn.device_id)),
-                detail: Some(why.clone()),
-                ..Default::default()
-            });
-            bail!("refused index entry from {}: {why}", conn.device_id);
+    let mut skipped: Vec<String> = Vec::new();
+    let mut kept = Vec::with_capacity(entries.len());
+    for e in entries {
+        match validate_entry(&e) {
+            Ok(()) => kept.push(e),
+            // A name an earlier version accepted (C1 controls, direction-changing characters), which
+            // an honest device of that version still announces: the entry is left out and the rest
+            // of the update is stored. Closing the connection, as for any other refused entry, would
+            // stop all syncing with that device because of one file.
+            Err(why) if pathsafe::refused_only_by_newer_rules(&e.path) => {
+                debug!(peer = %conn.device_id, %folder, "skipped an index entry: {why}");
+                skipped.push(why);
+            }
+            Err(why) => {
+                inner.history(HistoryEvent {
+                    kind: "index-refused".into(),
+                    folder: Some(folder.to_string()),
+                    device_id: Some(conn.device_id.to_string()),
+                    device_name: Some(inner.peer_name(&conn.device_id)),
+                    detail: Some(why.clone()),
+                    ..Default::default()
+                });
+                bail!("refused index entry from {}: {why}", conn.device_id);
+            }
         }
+    }
+    if !skipped.is_empty() && conn.skipped_entries.fetch_add(skipped.len() as u64, Ordering::Relaxed) == 0 {
+        inner.history(HistoryEvent {
+            kind: "index-refused".into(),
+            folder: Some(folder.to_string()),
+            device_id: Some(conn.device_id.to_string()),
+            device_name: Some(inner.peer_name(&conn.device_id)),
+            detail: Some(format!(
+                "{}; not synced (earlier versions accepted this name, this one refuses it); {} such entr{} in \
+                 this update, the rest is synced",
+                skipped[0],
+                skipped.len(),
+                if skipped.len() == 1 { "y" } else { "ies" }
+            )),
+            ..Default::default()
+        });
     }
     inner
         .db
-        .store_remote_entries(&conn.device_id, folder, index_id, max_sequence, &entries)?;
+        .store_remote_entries(&conn.device_id, folder, index_id, max_sequence, &kept)?;
     if let Some(rt) = inner.folder(folder) {
         rt.wake_puller.notify_one();
     }

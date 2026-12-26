@@ -126,6 +126,12 @@ fn walk(root: &Path, start: &Path, out: &mut Walk) {
             if ft.is_symlink() {
                 out.skipped
                     .push((path.display().to_string(), "symbolic links are not synced".into()));
+                // What the index has at or below a link stays as it was: a synced folder replaced by
+                // a link or a junction is not taken for deleted files (whose deletion would reach
+                // every other device).
+                if let Some(rel) = pathsafe::from_local(root, &path) {
+                    out.unreadable.push(rel);
+                }
                 continue;
             }
             if ft.is_dir() {
@@ -136,10 +142,18 @@ fn walk(root: &Path, start: &Path, out: &mut Walk) {
                 continue;
             }
             let Some(rel) = pathsafe::from_local(root, &path) else {
-                out.skipped.push((
-                    path.display().to_string(),
-                    "name cannot be synced to other systems".into(),
-                ));
+                let raw = pathsafe::relative(root, &path);
+                let why = match raw.as_deref().map(pathsafe::validate) {
+                    Some(Err(e)) => format!("name cannot be synced: {e}"),
+                    _ => "name cannot be synced to other systems".into(),
+                };
+                out.skipped.push((path.display().to_string(), why));
+                // A file indexed under older rules whose name is refused now (C1 controls since
+                // 0.1.1, direction-changing characters since 0.2.0) stays in the index as it was:
+                // taken for deleted, it would be deleted on every device that still accepts it.
+                if let Some(raw) = raw {
+                    out.unreadable.push(raw);
+                }
                 continue;
             };
             match entry.metadata().and_then(|m| size_and_mtime(&m)) {
@@ -227,11 +241,13 @@ pub fn scan_paths(
             continue;
         };
         looked_at.push(rel.clone());
-        // Through a link (a folder above it is one): not part of the folder, as in a full scan.
-        let parent_is_link = rel
-            .rsplit_once('/')
-            .is_some_and(|(parent, _)| pathsafe::check_no_links(root, parent).is_err());
-        if parent_is_link {
+        // A link, or below one: links are not synced, and what the index has there stays as it was,
+        // as in a full scan. Checked before the spelling: a link would show its target's names.
+        if pathsafe::check_no_links(root, rel).is_err() {
+            walked
+                .skipped
+                .push((full.display().to_string(), "symbolic links are not synced".into()));
+            walked.unreadable.push(rel.clone());
             continue;
         }
         // Spelt otherwise on disk (letter case, or an 8.3 short name in the watcher's report): this
@@ -243,9 +259,12 @@ pub fn scan_paths(
             continue;
         }
         match fs::symlink_metadata(&full) {
-            Ok(m) if m.file_type().is_symlink() => walked
-                .skipped
-                .push((full.display().to_string(), "symbolic links are not synced".into())),
+            Ok(m) if m.file_type().is_symlink() => {
+                walked
+                    .skipped
+                    .push((full.display().to_string(), "symbolic links are not synced".into()));
+                walked.unreadable.push(rel.clone());
+            }
             Ok(m) if m.is_dir() => walk(root, &full, &mut walked),
             Ok(m) if m.is_file() => match stat(&full) {
                 Ok((size, mtime)) => walked.files.push((rel.clone(), full, size, mtime)),
@@ -414,16 +433,18 @@ fn index(
         updates.push((entry, Some((size, mtime)), kind));
     }
 
+    // What the index has at or below an unreadable path (a directory that could not be listed, a link,
+    // a name no longer accepted) stays as it was. Looked up by each entry's own path and the folders
+    // above it, so many such paths do not make the comparison quadratic.
+    let unreadable: HashSet<&str> = walked.unreadable.iter().map(String::as_str).collect();
+    let kept = |path: &str| {
+        unreadable.contains("")
+            || unreadable.contains(path)
+            || path.match_indices('/').any(|(i, _)| unreadable.contains(&path[..i]))
+    };
     let mut gone: Vec<&String> = existing
         .iter()
-        .filter(|(path, row)| {
-            !row.entry.deleted
-                && !seen.contains(*path)
-                && !walked
-                    .unreadable
-                    .iter()
-                    .any(|d| d.is_empty() || *path == d || path.starts_with(&format!("{d}/")))
-        })
+        .filter(|(path, row)| !row.entry.deleted && !seen.contains(*path) && !kept(path))
         .map(|(path, _)| path)
         .collect();
     gone.sort();
@@ -672,6 +693,115 @@ mod tests {
         paths.sort();
         assert_eq!(paths, ["photos/a.jpg", "photos/b.jpg"]);
         assert_eq!(s.db.max_sequence("f").unwrap(), 2, "one sequence number per file");
+    }
+
+    /// A directory link at `link` pointing to `target`: a junction on Windows (no administrator
+    /// rights needed), a symbolic link elsewhere.
+    fn dir_link(link: &Path, target: &Path) {
+        #[cfg(windows)]
+        {
+            let out = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(link)
+                .arg(target)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "mklink /J failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(target, link).unwrap();
+    }
+
+    /// A synced folder replaced by a link (a junction on Windows) keeps its files in the index: links
+    /// are not synced, and their deletion would have reached every other device.
+    #[test]
+    fn a_folder_replaced_by_a_link_is_not_taken_for_deleted_files() {
+        let s = Setup::new("link");
+        s.write("docs/a.txt", b"synced before");
+        s.write("keep.txt", b"k");
+        s.full();
+        fs::remove_dir_all(s.data.join("docs")).unwrap();
+        let elsewhere = s.data.parent().unwrap().join("elsewhere");
+        fs::create_dir_all(&elsewhere).unwrap();
+        fs::write(elsewhere.join("b.txt"), b"not part of the folder").unwrap();
+        dir_link(&s.data.join("docs"), &elsewhere);
+        for (what, o) in [
+            ("docs/a.txt", s.some(&["docs/a.txt"])),
+            ("docs", s.some(&["docs"])),
+            ("whole folder", s.full()),
+        ] {
+            assert!(o.changes.is_empty(), "{what}: {:?}", o.changes);
+            assert!(
+                o.skipped.iter().any(|(_, why)| why.contains("link")),
+                "{what}: {:?}",
+                o.skipped
+            );
+        }
+        let index = s.index();
+        assert!(!index["docs/a.txt"].0, "docs/a.txt was marked deleted");
+        assert!(!index.contains_key("docs/b.txt"), "a file behind the link was indexed");
+        // Removing the link leaves the folder gone: now its files are deleted.
+        fs::remove_dir(s.data.join("docs")).unwrap();
+        let o = s.full();
+        assert_eq!(o.changes.len(), 1);
+        assert!(s.index()["docs/a.txt"].0);
+    }
+
+    /// A file indexed under older rules whose name this version refuses (a direction-changing
+    /// character, refused since 0.2.0; C1 controls since 0.1.1) stays in the index as it was. Taken for
+    /// deleted, its deletion would have reached every device that still accepts the name. Once the
+    /// person renames the file, the old name is deleted and the new one synced as usual.
+    #[test]
+    fn a_name_refused_since_it_was_indexed_is_not_taken_for_a_deleted_file() {
+        let s = Setup::new("refused-name");
+        let name = "invoice\u{202E}fdp.exe";
+        s.write(name, b"indexed by 0.1.1");
+        s.write("keep.txt", b"k");
+        s.full();
+        // The record 0.1.1 wrote for it (this version's scan does not index the name).
+        let full = s.data.join(name);
+        let (size, mtime) = stat(&full).unwrap();
+        let m = chunker::chunk_file(&full).unwrap();
+        let mut version = crate::vv::VersionVector::new();
+        version.increment(1, 1);
+        let entry = FileEntry {
+            path: name.into(),
+            sequence: 0,
+            version,
+            deleted: false,
+            size,
+            hash: Some(m.hash),
+            chunks: m.chunks,
+            modified_ms: mtime / 1_000_000,
+            modified_by: 1,
+        };
+        s.db.write(|tx| db::put_file(tx, "f", &entry, Some((size, mtime))))
+            .unwrap();
+        for (what, o) in [("whole folder", s.full()), ("by path", s.some(&[name]))] {
+            assert!(o.changes.is_empty(), "{what}: {:?}", o.changes);
+        }
+        let o = s.full();
+        assert!(
+            o.skipped.iter().any(|(_, why)| why.contains("direction-changing")),
+            "{:?}",
+            o.skipped
+        );
+        assert!(!s.index()[name].0, "the file was marked deleted");
+        fs::rename(&full, s.data.join("invoice.pdf")).unwrap();
+        let o = s.full();
+        let mut kinds: Vec<(String, ChangeKind)> = o.changes.iter().map(|c| (c.path.clone(), c.kind)).collect();
+        kinds.sort_by(|a, b| a.0.cmp(&b.0));
+        assert_eq!(
+            kinds,
+            [
+                ("invoice.pdf".to_string(), ChangeKind::Created),
+                (name.to_string(), ChangeKind::Deleted)
+            ]
+        );
     }
 
     #[test]

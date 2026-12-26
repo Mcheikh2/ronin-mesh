@@ -911,3 +911,71 @@ async fn names_that_differ_only_in_case_become_a_conflict_without_rescans() {
     server.abort();
     node.stop();
 }
+
+/// A device running an earlier version can announce names that this version refuses but that version
+/// accepted: direction-changing characters (refused since 0.2.0) and C1 controls (since 0.1.1). Those
+/// entries are skipped and noted once in the history; the rest of the update syncs over the same
+/// connection. Before, such an entry closed the connection like a hostile path, so one such file
+/// stopped all syncing with that device (it reconnected and was dropped again).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn names_an_earlier_version_accepted_are_skipped_and_the_rest_syncs() {
+    let _p = ports_lock();
+    let (_dir, mut node) = start("older-names");
+    block(|| node.add_folder("docs"));
+    let peer = Fake::new("older-peer");
+    peer.pair(&node).await;
+    let names = ["invoice\u{202E}fdp.exe", "csi\u{9b}31m.txt", "report.txt"];
+    let contents: Vec<Vec<u8>> = names
+        .iter()
+        .map(|n| format!("{n:?} from a device of an earlier version\n").into_bytes())
+        .collect();
+    let entries: Vec<FileEntry> = names.iter().zip(&contents).map(|(n, c)| peer.entry(n, c)).collect();
+    let (mut rx, mut tx, _) = peer.connect(&node, vec![announce("docs")]).await;
+    until(&mut rx, 5, |m| matches!(m, Message::IndexRequest { .. }))
+        .await
+        .unwrap();
+    tx.send(
+        &Message::IndexUpdate {
+            folder: "docs".into(),
+            index_id: 1,
+            max_sequence: 1,
+            entries,
+        },
+        None,
+    )
+    .await
+    .unwrap();
+    // The fake device cannot be dialled back: report.txt arrives only over this connection.
+    let server = serve(rx, tx, &contents, Arc::new(Mutex::new(Vec::new())));
+    block(|| {
+        wait_until(
+            "report.txt arrives over the same connection",
+            Duration::from_secs(20),
+            || node.read("report.txt").as_deref() == Some(&contents[2][..]),
+        );
+        std::thread::sleep(Duration::from_secs(1));
+        assert_eq!(
+            node.files(),
+            vec!["report.txt".to_string()],
+            "only the accepted name is written"
+        );
+        assert!(node.in_sync("docs"), "skipped names are not shown as still to receive");
+        assert!(
+            node.state().peers.iter().any(|p| p.name == "older-peer" && p.connected),
+            "the device is still connected"
+        );
+        let refused: Vec<_> = node
+            .history()
+            .into_iter()
+            .filter(|e| e.kind == "index-refused")
+            .collect();
+        assert_eq!(refused.len(), 1, "one line for the update: {refused:?}");
+        let detail = refused[0].detail.clone().unwrap_or_default();
+        assert!(
+            detail.contains("not synced") && detail.contains("2 such entries"),
+            "{detail}"
+        );
+    });
+    server.abort();
+    node.stop();
+}

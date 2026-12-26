@@ -16,6 +16,8 @@
 //! per attempt). One who knows the code still cannot choose a matching SAS: the inviter commits to `nI`
 //! before it sees `nJ`, and the joiner sends `nJ` before it sees `nI`.
 
+use std::time::Duration;
+
 use subtle::ConstantTimeEq;
 use tokio::{
     io::{AsyncRead, AsyncWrite},
@@ -54,6 +56,21 @@ pub enum PairError {
     Spake,
     #[error("no decision within the time limit")]
     Timeout,
+    #[error("the other device stopped answering during pairing")]
+    Silent,
+}
+
+/// Time the other device has to send its next pairing message. No person is involved in these steps
+/// (the decision after them has its own limit), so a device silent this long has gone away or is
+/// stalling; before, the session and its connection waited for as long as the connection lasted.
+pub const STEP_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// The other side's next message, within `STEP_TIMEOUT`.
+async fn next_message<R: AsyncRead + Unpin>(rx: &mut Receiver<R>) -> Result<Message, PairError> {
+    match tokio::time::timeout(STEP_TIMEOUT, rx.recv()).await {
+        Ok(r) => Ok(r?),
+        Err(_) => Err(PairError::Silent),
+    }
 }
 
 /// A new uniformly random 8-digit code.
@@ -156,7 +173,7 @@ where
         None,
     )
     .await?;
-    let (nonce_j, msg_b, confirm_j) = match rx.recv().await? {
+    let (nonce_j, msg_b, confirm_j) = match next_message(rx).await? {
         Message::PairResponse { nonce, spake, confirm } => (nonce, spake, confirm),
         Message::PairFailed { reason } => return Err(PairError::Remote(clean_name(&reason))),
         _ => return Err(PairError::Unexpected("expected PairResponse")),
@@ -211,7 +228,7 @@ where
         None,
     )
     .await?;
-    let (peer_name, commit, msg_a) = match rx.recv().await? {
+    let (peer_name, commit, msg_a) = match next_message(rx).await? {
         Message::PairStart {
             name,
             commitment,
@@ -237,7 +254,7 @@ where
         None,
     )
     .await?;
-    let (nonce_i, confirm_i) = match rx.recv().await? {
+    let (nonce_i, confirm_i) = match next_message(rx).await? {
         Message::PairReveal { nonce, confirm } => (nonce, confirm),
         Message::PairFailed { reason } => return Err(PairError::Remote(clean_name(&reason))),
         _ => return Err(PairError::Unexpected("expected PairReveal")),

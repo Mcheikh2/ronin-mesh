@@ -353,6 +353,8 @@ fn a_transfer_resumes_after_the_sender_is_killed() {
     let killed_at = Instant::now();
     std::thread::sleep(Duration::from_millis(1500));
     assert!(b.read("video.bin").is_none(), "nothing half-written reaches the folder");
+    // Away long enough for bravo to try twice and fail (its retry delay grows 2 s, then 4 s).
+    std::thread::sleep(Duration::from_millis(5000));
     a.start();
     assert_eq!(
         a.state().default_limit_bps,
@@ -360,9 +362,19 @@ fn a_transfer_resumes_after_the_sender_is_killed() {
         "the default limit set through the API survives a restart"
     );
     a.set_limit(0, None);
-    wait_until("bravo finishes the file", Duration::from_secs(120), || {
-        b.read("video.bin").as_deref() == Some(&data[..])
+    wait_until("bravo sees alpha again", Duration::from_secs(30), || b.connected_to(&a));
+    let reconnected_at = Instant::now();
+    // Bravo takes the transfer up again as soon as alpha is back; before, it first waited out the
+    // retry delay of its failed attempts (2 s, then 4 s).
+    wait_until("bravo resumes the transfer", Duration::from_secs(60), || {
+        b.read("video.bin").is_some() || b.state().transfers.iter().any(|t| t.path == "video.bin")
     });
+    let resumed_after = reconnected_at.elapsed();
+    // The file is moved into place just before its index record and history line are written.
+    wait_until("bravo finishes the file", Duration::from_secs(120), || {
+        b.read("video.bin").as_deref() == Some(&data[..]) && b.event("remote-create", "video.bin").is_some()
+    });
+    let catch_up = reconnected_at.elapsed();
     let ev = b.event("remote-create", "video.bin").expect("history of the transfer");
     let fetched_after = ev.bytes_fetched.unwrap();
     let resumed = ev.bytes_resumed.unwrap_or(0);
@@ -376,9 +388,17 @@ fn a_transfer_resumes_after_the_sender_is_killed() {
     record(&format!(
         "resume (sender killed): {size} byte file, sender killed after bravo had {fetched_before} bytes (sampled); \
          after the sender restarted {resumed} bytes were kept from the partial file and {fetched_after} bytes \
-         fetched; kill to finish {:.1} s",
-        killed_at.elapsed().as_secs_f64()
+         fetched; kill to finish {:.1} s (restart 6.5 s after the kill); from reconnection, transfer resumed \
+         after {:.2} s and file finished after {:.2} s",
+        killed_at.elapsed().as_secs_f64(),
+        resumed_after.as_secs_f64(),
+        catch_up.as_secs_f64()
     ));
+    assert!(
+        resumed_after < Duration::from_secs(2),
+        "bravo took the transfer up again only {resumed_after:?} after alpha was back: it waited out its \
+         retry delay"
+    );
     a.stop();
     b.stop();
 }

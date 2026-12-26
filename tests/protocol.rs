@@ -480,3 +480,29 @@ async fn pairing_keys_are_bound_to_the_session() {
         pairing::confirmation(&key, b"inviter")
     );
 }
+
+/// A device that goes silent half-way through pairing does not hold the session for ever: each step
+/// waits at most `pairing::STEP_TIMEOUT` for the other side's next message. Time is paused, so the
+/// 30 seconds pass at once.
+#[tokio::test(start_paused = true)]
+async fn a_device_that_goes_silent_during_pairing_is_given_up() {
+    let limit = pairing::STEP_TIMEOUT * 3;
+    // The joiner says hello and then nothing more.
+    let (mut i, mut j) = session(Identity::generate().unwrap(), Identity::generate().unwrap()).await;
+    j.tx.send(
+        &Message::PairHello {
+            name: "silent".into(),
+            listen_port: None,
+        },
+        None,
+    )
+    .await
+    .unwrap();
+    let r = tokio::time::timeout(limit, run_inviter(&mut i, "12345678")).await;
+    assert!(matches!(r, Ok(Err(PairError::Silent))), "inviter: {r:?}");
+    // The inviter never answers the joiner's hello.
+    let (_quiet_inviter, mut j2) = session(Identity::generate().unwrap(), Identity::generate().unwrap()).await;
+    let r = tokio::time::timeout(limit, run_joiner(&mut j2, "12345678")).await;
+    assert!(matches!(r, Ok(Err(PairError::Silent))), "joiner: {r:?}");
+    drop(j);
+}

@@ -27,6 +27,10 @@ use crate::{ids::DeviceId, proto::clean_name};
 
 pub const MAGIC: &[u8; 6] = b"RMESH1";
 pub const MAX_BEACON: usize = 512;
+/// Devices kept in the table of nearby devices at most. A device already listed is always updated;
+/// a new one waits for a free place (entries expire after their time to live), so a flood of
+/// made-up beacons cannot grow the table without limit or push out devices already seen.
+pub const MAX_NEARBY: usize = 256;
 pub const LAN_GROUP: Ipv4Addr = Ipv4Addr::new(239, 255, 72, 22);
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -95,6 +99,12 @@ impl NearbyTable {
             return None;
         }
         let addr = SocketAddr::new(from.ip(), beacon.port);
+        if !self.entries.contains_key(&id) && self.entries.len() >= MAX_NEARBY {
+            self.expire(now_ms);
+            if self.entries.len() >= MAX_NEARBY {
+                return None;
+            }
+        }
         self.entries.insert(
             id.clone(),
             Nearby {
@@ -286,6 +296,32 @@ mod tests {
         assert_eq!(t.list().len(), 1);
         t.expire(16_000);
         assert!(t.list().is_empty());
+    }
+
+    /// A flood of beacons with made-up device ids keeps the table at its limit, and a device that
+    /// was there before the flood stays listed and updated.
+    #[test]
+    fn a_flood_of_beacons_does_not_grow_the_table_without_limit() {
+        let me = PublicKey([9; 32]).device_id();
+        let mut t = NearbyTable::new(15_000);
+        let from: SocketAddr = "127.0.0.1:50000".parse().unwrap();
+        let known = t.observe(&beacon(1, 47224), from, 1_000, &me).unwrap();
+        for i in 0..10_000u32 {
+            let mut key = [7u8; 32];
+            key[..4].copy_from_slice(&i.to_le_bytes());
+            let fake = Beacon {
+                device_id: PublicKey(key).device_id().to_string(),
+                name: format!("fake{i}"),
+                port: 40000,
+                pairing_open: true,
+            };
+            t.observe(&fake, from, 2_000, &me);
+        }
+        assert!(t.list().len() <= MAX_NEARBY, "{} entries", t.list().len());
+        assert!(t.observe(&beacon(1, 47225), from, 3_000, &me).is_some());
+        assert_eq!(t.get(&known).unwrap().addr.port(), 47225);
+        // Once the flood's entries expire, new devices get in again.
+        assert!(t.observe(&beacon(2, 47226), from, 20_000, &me).is_some());
     }
 
     #[tokio::test]

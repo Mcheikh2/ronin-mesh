@@ -212,6 +212,10 @@ pub async fn puller_loop(inner: Arc<Inner>, folder: Arc<FolderRt>) {
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
         for _round in 0..50 {
+            if folder.retry_now.swap(false, std::sync::atomic::Ordering::Relaxed) {
+                // A device connected: what failed while it was away is tried again now.
+                backoff.clear();
+            }
             let f = folder.clone();
             let needs = match blocking(&inner, move |i| {
                 let needs = compute_needs(i, &f)?;

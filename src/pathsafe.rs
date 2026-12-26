@@ -28,6 +28,8 @@ pub enum PathError {
     BadComponent,
     #[error("control character in path")]
     Control,
+    #[error("direction-changing character in path (it can make a name look like another)")]
+    Bidi,
     #[error("character not allowed in file names: {0:?}")]
     Reserved(char),
     #[error("name ends with a dot or a space")]
@@ -87,6 +89,12 @@ pub fn validate(rel: &str) -> Result<(), PathError> {
         if comp.chars().any(char::is_control) {
             return Err(PathError::Control);
         }
+        // Embeddings, overrides and isolates (U+202A-U+202E, U+2066-U+2069): with them a paired
+        // device could make `invoice\u{202E}fdp.exe` display as `invoiceexe.pdf`. Names in
+        // right-to-left scripts do not need them and are accepted.
+        if comp.chars().any(is_bidi_control) {
+            return Err(PathError::Bidi);
+        }
         if let Some(c) = comp.chars().find(|c| matches!(c, '<' | '>' | '"' | '|' | '?' | '*')) {
             return Err(PathError::Reserved(c));
         }
@@ -101,6 +109,32 @@ pub fn validate(rel: &str) -> Result<(), PathError> {
         }
     }
     Ok(())
+}
+
+/// Direction-changing embeddings, overrides and isolates, refused in names since 0.2.0.
+fn is_bidi_control(c: char) -> bool {
+    matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
+}
+
+/// True when `rel` is refused only for characters that earlier versions accepted: C1 control
+/// characters (refused since 0.1.1) and direction-changing characters (since 0.2.0). An honest device
+/// running such a version can still announce the name, so a receiver skips the entry instead of
+/// treating the device as hostile. Every other refusal (an escape from the folder, a reserved name, a
+/// C0 control) was refused by 0.1.0 already, which never indexes such a name. Each of those characters
+/// is checked again in a stand-in of the same UTF-8 length, so the length limits apply as before.
+pub fn refused_only_by_newer_rules(rel: &str) -> bool {
+    if validate(rel).is_ok() {
+        return false;
+    }
+    let stand_in: String = rel
+        .chars()
+        .map(|c| match c {
+            '\u{80}'..='\u{9F}' => 'é',
+            c if is_bidi_control(c) => '€',
+            c => c,
+        })
+        .collect();
+    stand_in != rel && validate(&stand_in).is_ok()
 }
 
 /// Joins a validated relative path below `root`.
@@ -192,6 +226,14 @@ pub fn case_clash(root: &Path, rel: &str) -> Option<CaseClash> {
 /// The relative form of a file found by the scanner, or `None` when it cannot be synced (outside the
 /// root, not UTF-8, or not a valid name for other devices).
 pub fn from_local(root: &Path, full: &Path) -> Option<String> {
+    let joined = relative(root, full)?;
+    validate(&joined).ok()?;
+    Some(joined)
+}
+
+/// The `/`-separated relative form of a path below `root`, valid or not; `None` outside the root or
+/// when it is not UTF-8. Used to recognise index entries of names that are no longer accepted.
+pub fn relative(root: &Path, full: &Path) -> Option<String> {
     let rel = full.strip_prefix(root).ok()?;
     let mut parts = Vec::new();
     for comp in rel.components() {
@@ -200,9 +242,7 @@ pub fn from_local(root: &Path, full: &Path) -> Option<String> {
             _ => return None,
         }
     }
-    let joined = parts.join("/");
-    validate(&joined).ok()?;
-    Some(joined)
+    Some(parts.join("/"))
 }
 
 #[cfg(test)]
@@ -257,6 +297,48 @@ mod tests {
         }
         assert_eq!(validate(&"a/".repeat(600)), Err(PathError::TooLong));
         assert_eq!(validate(&"x".repeat(256)), Err(PathError::BadComponent));
+    }
+
+    #[test]
+    fn refuses_direction_changing_characters() {
+        for bad in ["invoice\u{202E}fdp.exe", "a\u{202A}b", "dir\u{2066}/x", "x/\u{2069}y"] {
+            assert_eq!(validate(bad), Err(PathError::Bidi), "{bad:?}");
+        }
+        for ok in ["שלום.txt", "ملف/تقرير.pdf", "mixed עברית and English.md"] {
+            assert_eq!(validate(ok), Ok(()), "{ok:?}");
+        }
+    }
+
+    /// Names an earlier version accepted are told apart from names no version ever accepted: a
+    /// receiver skips the first kind and drops the connection for the second.
+    #[test]
+    fn names_refused_only_since_an_earlier_version_are_recognised() {
+        for older in [
+            "invoice\u{202E}fdp.exe",
+            "dir\u{2066}/x.txt",
+            "csi\u{9b}31m.txt",
+            "a\u{85}b/c\u{202A}d",
+        ] {
+            assert!(validate(older).is_err(), "{older:?}");
+            assert!(refused_only_by_newer_rules(older), "{older:?}");
+        }
+        for never in [
+            "ok.txt",
+            "../escape\u{202E}.txt",
+            "bell\u{7}\u{202E}",
+            "CON",
+            "what?\u{9b}",
+            "trailing\u{202E}.",
+            "",
+        ] {
+            assert!(!refused_only_by_newer_rules(never), "{never:?}");
+        }
+        // The length limits count the real characters: 85 three-byte characters are 255 bytes.
+        let at_limit = "\u{202E}".repeat(85);
+        assert!(refused_only_by_newer_rules(&at_limit));
+        let over = format!("{at_limit}x");
+        assert_eq!(validate(&over.replace('\u{202E}', "€")), Err(PathError::BadComponent));
+        assert!(!refused_only_by_newer_rules(&over));
     }
 
     fn scratch(name: &str) -> PathBuf {

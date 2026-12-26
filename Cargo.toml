@@ -42,6 +42,10 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 ureq = { version = "3", default-features = false, features = ["json"] }
 
+[dev-dependencies]
+# Paused time in tests of time limits (a feature of the tokio above; no other crate).
+tokio = { version = "1.55", features = ["test-util"] }
+
 [profile.release]
 lto = "thin"
 codegen-units = 4
