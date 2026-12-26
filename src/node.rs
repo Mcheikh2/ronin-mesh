@@ -738,7 +738,20 @@ async fn watch_loop(inner: Arc<Inner>, folder: Arc<FolderRt>) {
             // The watcher lost events (its buffer overflowed): everything is scanned.
             Ok(ev) if ev.need_rescan() => None,
             Ok(ev) => {
-                let paths: Vec<PathBuf> = ev.paths.into_iter().filter(|p| !p.starts_with(&temp)).collect();
+                use notify::event::{EventKind, ModifyKind};
+                // A folder is reported as modified when something in it changes; that change is
+                // reported on its own, so the folder is not listed again (on Windows each new file
+                // made its whole directory be listed).
+                let touched = matches!(
+                    ev.kind,
+                    EventKind::Modify(ModifyKind::Any | ModifyKind::Data(_) | ModifyKind::Metadata(_))
+                );
+                let paths: Vec<PathBuf> = ev
+                    .paths
+                    .into_iter()
+                    .filter(|p| !p.starts_with(&temp))
+                    .filter(|p| !(touched && std::fs::symlink_metadata(p).is_ok_and(|m| m.is_dir())))
+                    .collect();
                 if paths.is_empty() {
                     return;
                 }

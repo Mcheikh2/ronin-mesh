@@ -210,7 +210,9 @@ pub fn scan_paths(
     let started = Instant::now();
     let mut walked = Walk::default();
     let mut looked_at = Vec::new();
-    let mut queue: Vec<String> = paths.iter().rev().cloned().collect();
+    // A path inside a folder that is also listed is covered by that folder's listing.
+    let covered = |rel: &str| rel.match_indices('/').any(|(i, _)| paths.contains(&rel[..i]));
+    let mut queue: Vec<String> = paths.iter().filter(|p| !covered(p)).rev().cloned().collect();
     let mut queued: HashSet<String> = paths.iter().cloned().collect();
     while let Some(rel) = queue.pop() {
         let rel = &rel;
@@ -337,7 +339,10 @@ fn index(
     // values can lag behind on Windows) and then hashed.
     let mut changed: Vec<(String, PathBuf, u64, i64)> = Vec::new();
     for (rel, full, size, mtime) in walked.files {
-        seen.insert(rel.clone());
+        if !seen.insert(rel.clone()) {
+            // Found twice (a file and its folder were both looked at): one version, not two.
+            continue;
+        }
         let same = |o: &FileRow, size: u64, mtime: i64| {
             !o.entry.deleted && o.local_size == Some(size) && o.local_mtime == Some(mtime)
         };
@@ -654,6 +659,19 @@ mod tests {
             let manifest = chunker::chunk_file(&s.data.join(&path)).unwrap();
             assert_eq!(hash, Some(manifest.hash), "{path}");
         }
+    }
+
+    #[test]
+    fn a_new_folder_reported_with_its_files_gives_one_version_per_file() {
+        let s = Setup::new("folder-and-files");
+        s.full();
+        s.write("photos/a.jpg", b"first picture");
+        s.write("photos/b.jpg", b"second picture");
+        let o = s.some(&["photos", "photos/a.jpg", "photos/b.jpg"]);
+        let mut paths: Vec<&str> = o.changes.iter().map(|c| c.path.as_str()).collect();
+        paths.sort();
+        assert_eq!(paths, ["photos/a.jpg", "photos/b.jpg"]);
+        assert_eq!(s.db.max_sequence("f").unwrap(), 2, "one sequence number per file");
     }
 
     #[test]
